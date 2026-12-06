@@ -31,6 +31,7 @@ jobs:
           targets: ${{ matrix.target }}
 
       - name: Install dependencies
+        if: matrix.target == 'x86_64-unknown-linux-gnu'
         run: |
           sudo apt-get update
           sudo apt-get install -y libseccomp-dev
@@ -40,17 +41,21 @@ jobs:
         run: |
           sudo dpkg --add-architecture arm64
           # Update existing sources to be amd64 only to prevent 404s
-          if [ -f /etc/apt/sources.list.d/ubuntu.sources ]; then
+          if [ -f /etc/apt/sources.list.d/ubuntu.sources ] && ! grep -q '^Architectures:' /etc/apt/sources.list.d/ubuntu.sources; then
             sudo sed -i 's/^Types: deb/Types: deb\nArchitectures: amd64/' /etc/apt/sources.list.d/ubuntu.sources
           fi
-          # Add arm64 specific ports repositories
-          sudo bash -c 'echo "Types: deb
+          # Add arm64 ports repositories matching the host Ubuntu codename so
+          # multi-arch packages (e.g. libseccomp2:arm64 vs :amd64) stay in sync.
+          CODENAME=$(. /etc/os-release && echo "$VERSION_CODENAME")
+          sudo tee /etc/apt/sources.list.d/arm64.sources >/dev/null <<EOF
+          Types: deb
           Architectures: arm64
           URIs: http://ports.ubuntu.com/ubuntu-ports
-          Suites: noble noble-updates noble-security
+          Suites: ${CODENAME} ${CODENAME}-updates ${CODENAME}-security
           Components: main restricted universe multiverse
-          Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg" > /etc/apt/sources.list.d/arm64.sources'
-          
+          Signed-By: /usr/share/keyrings/ubuntu-archive-keyring.gpg
+          EOF
+
           sudo apt-get update
           sudo apt-get install -y gcc-aarch64-linux-gnu libseccomp-dev:arm64
 
