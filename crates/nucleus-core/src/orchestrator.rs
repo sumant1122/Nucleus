@@ -364,7 +364,15 @@ pub fn run_parent_orchestrator(args: RunArgs, parsed: ParsedRun) -> Result<()> {
         .arg("--memory")
         .arg(&args.memory)
         .arg("--network")
-        .arg(&args.network);
+        .arg(if has_bridge_network {
+            args.network.as_str()
+        } else {
+            "none"
+        });
+
+    if let Some(policy) = &args.network_policy {
+        child_cmd.arg("--network-policy").arg(policy);
+    }
 
     if args.rootless {
         child_cmd.arg("--rootless");
@@ -1196,7 +1204,21 @@ fn configure_loopback_only(pid: &str) -> Result<()> {
         "nsenter",
         &["-t", pid, "-n", "ip", "link", "set", "lo", "up"],
     )
-    .context("Failed to bring up loopback interface in container")
+    .context("Failed to bring up loopback interface in container")?;
+    // Best-effort: prevent IPv6 autoconfig inside isolated namespaces.
+    crate::utils::try_command(
+        "nsenter",
+        &[
+            "-t",
+            pid,
+            "-n",
+            "sysctl",
+            "-q",
+            "-w",
+            "net.ipv6.conf.default.disable_ipv6=1",
+        ],
+    );
+    Ok(())
 }
 
 /// Configures the loopback and veth interface inside the container's netns.
@@ -1226,6 +1248,20 @@ fn configure_container_network(
             )
         })?;
     }
+    // Best-effort: disable IPv6 on the bridge-facing interface so IPv4
+    // firewall policies cannot be bypassed over IPv6.
+    crate::utils::try_command(
+        "nsenter",
+        &[
+            "-t",
+            pid,
+            "-n",
+            "sysctl",
+            "-q",
+            "-w",
+            "net.ipv6.conf.eth0.disable_ipv6=1",
+        ],
+    );
     Ok(())
 }
 

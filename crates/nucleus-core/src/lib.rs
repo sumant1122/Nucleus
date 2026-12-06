@@ -18,6 +18,8 @@ pub mod doctor;
 pub mod image;
 pub mod net;
 pub mod orchestrator;
+#[cfg(test)]
+mod properties;
 pub mod state;
 pub mod stats;
 pub mod utils;

@@ -15,7 +15,10 @@
 //! unsafe value. `proptest` explores far more inputs than the example-based tests
 //! and shrinks any counterexample to a minimal reproducer.
 
-use crate::net::{Ipv4Net, parse_ipv4, parse_port_mapping, u32_to_ip};
+use crate::net::{
+    Ipv4Net, parse_allowlist_destination, parse_allowlist_rule, parse_ipv4, parse_port_mapping,
+    u32_to_ip,
+};
 use crate::utils::{
     MAX_NAME_LEN, MemoryLimit, generate_veth_names, normalize_container_path, parse_env_assignment,
     parse_volume, validate_container_name,
@@ -245,6 +248,25 @@ proptest! {
                 // A bind address must be a real address if it was accepted.
                 prop_assert!(parse_ipv4(ip).is_ok(), "bad bind address from {spec:?}: {ip:?}");
             }
+        }
+    }
+
+    /// An accepted allowlist destination is always normalized, flag-safe, and idempotent.
+    #[test]
+    fn accepted_allowlist_destinations_are_safe_and_idempotent(spec in any::<String>()) {
+        if let Ok(normalized) = parse_allowlist_destination(&spec) {
+            prop_assert!(!normalized.is_empty());
+            prop_assert!(!normalized.starts_with('-'), "flag-like destination: {normalized:?}");
+            prop_assert!(!normalized.chars().any(char::is_whitespace), "whitespace in {normalized:?}");
+            prop_assert!(!normalized.contains('\0'), "NUL in {normalized:?}");
+
+            let rule = parse_allowlist_rule(&normalized).expect("normalized rule must re-parse");
+            if let Some(port) = rule.port {
+                prop_assert!(port >= 1);
+                let proto = rule.protocol.as_deref().unwrap_or("");
+                prop_assert!(proto == "tcp" || proto == "udp", "bad protocol: {proto:?}");
+            }
+            prop_assert_eq!(parse_allowlist_destination(&normalized).unwrap(), normalized);
         }
     }
 }

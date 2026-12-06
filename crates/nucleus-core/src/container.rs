@@ -552,10 +552,22 @@ fn setup_container_env(
     )
     .ok();
 
-    // DNS configuration, inherited from the host where possible.
+    // DNS configuration: omit external resolvers when networking is disabled.
+    let network_disabled = args.rootless
+        || args.network.trim().is_empty()
+        || args.network.eq_ignore_ascii_case("none")
+        || args
+            .network_policy
+            .as_deref()
+            .is_some_and(|p| p.trim().eq_ignore_ascii_case("none"));
     let resolv_conf = "/etc/resolv.conf";
     let _ = fs::remove_file(resolv_conf);
-    fs::write(resolv_conf, host_resolv_conf()).ok();
+    let resolv_contents = if network_disabled {
+        "# network disabled\n".to_string()
+    } else {
+        host_resolv_conf()
+    };
+    fs::write(resolv_conf, resolv_contents).ok();
 
     // 6. Read-only RootFS
     if args.readonly {
