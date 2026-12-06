@@ -1,5 +1,6 @@
 [package]
 name = "nucleus-api"
+version.workspace = true
 description = "Shared API types for the Nucleus agent sandbox: SandboxSpec, ExecRequest, Events, etc."
 repository = "https://github.com/sumant1122/Nucleus"
 edition = "2024"

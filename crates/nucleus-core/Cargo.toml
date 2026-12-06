@@ -1,5 +1,6 @@
 [package]
 name = "nucleus-core"
+version.workspace = true
 description = "Nucleus container engine core: namespaces, cgroups, OverlayFS, seccomp, sandbox runtime."
 repository = "https://github.com/sumant1122/Nucleus"
 keywords = ["containers", "rust", "linux", "namespaces", "cgroups", "sandbox"]

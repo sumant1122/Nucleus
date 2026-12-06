@@ -7,6 +7,24 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ---
 
+## [0.5.0] - 2026-12-06
+
+### Added
+- **Policy-driven network control** — `NetworkRule` parser (`parse_network_rule`) supporting IPv4/CIDR blocks, exact and wildcard FQDNs (`api.github.com`, `*.pypi.org`), and optional port/port-range + protocol filters (`:443`, `:53/udp`, `:8000-8080/tcp`).
+- **Denylists & isolation presets** — `network_denylist` (`--network-denylist`), `block_private_networks` (`--block-private-networks` blocking RFC1918 + CGNAT `100.64.0.0/10`), and `isolate_containers` (`--isolate-containers` blocking bridge lateral traffic) across `nucleus-api`, `nucleus-core`, `sandboxd`, Python/TypeScript SDKs, and the MCP server.
+- **Built-in DNS filtering proxy** (`nucleus-core::dns`) — pure-Rust UDP DNS proxy bound on the bridge gateway with `NUCLEUS-PREROUTING` port-53 DNAT. Allowed queries dynamically install resolved IPv4 `A` records into per-container `NUCLEUS-DN-<hash>` chains; denied queries return `REFUSED` and emit `SandboxEvent::NetworkDenied` on `sandboxd`'s SSE event stream.
+- **Live policy updates** — `PUT /sandboxes/:id/network` in `sandboxd` (`update_network_policy` in `nucleus-core`, `update_network_policy` / `updateNetworkPolicy` in SDKs, and `sandbox_update_network_policy` in MCP) to update firewall and DNS rules without restarting running sandboxes.
+- **Host & IPv6 isolation** — `NUCLEUS-INPUT` chain blocking new connections from bridge containers to host services, `NUCLEUS-POLICY` sub-chain for per-container `NUCLEUS-FW-<hash>` jumps and inbound lateral isolation, default `169.254.0.0/16` (cloud metadata) and `127.0.0.0/8` egress drops, `ESTABLISHED,RELATED` inbound tightening, and best-effort IPv6 isolation via `ip6tables` and container `sysctl`.
+- **`--network-policy` CLI flag** — explicit `none | allowlist | open` selection on `nucleus run`.
+
+### Fixed
+- **Allowlist bypass & rule leaks** — per-container `NUCLEUS-FW-<hash>` chains are evaluated in `NUCLEUS-POLICY` before `Open` bridge `ACCEPT` rules, and `teardown_container` / `flush_chains` now clean up per-container chains, jumps, and DNS redirects so reused IPs never inherit stale rules.
+- **`NetworkPolicy::None` & empty allowlist handling** — `none` skips bridge/IPAM/veth setup while bringing up `lo` and omitting external `/etc/resolv.conf` nameservers; an `allowlist` policy with zero destinations now enforces default-deny instead of falling back to `open`.
+- **CLI `--network-allowlist` default** — removed `default_value = ""` on `Vec<String>` in `RunArgs` so omitting the flag produces an empty list rather than `[""]`.
+- **`nucleus-api` & `sandboxd` wiring** — added `network_allowlist` and `#[serde(default)]` / `#[serde(rename_all = "snake_case")]` on `SandboxSpec` and `NetworkPolicy`, forwarded `spec.network_allowlist` in `spec_to_config`, and reported configured policies for stopped sandboxes.
+- **Zero-byte memory limit & `execvp` unreachable warning** — `MemoryLimit::parse("0")` is now rejected (caught after re-enabling `properties.rs` in `nucleus-core`), and `container.rs` matches exhaustively on `execvp` under `-D warnings`.
+- **CI & integration test wiring** — wired `tests/integration_tests.rs` into `crates/nucleus-cli/Cargo.toml` and replaced `sudo -E` in `.github/workflows/ci.yml` and `Justfile` for `sudo-rs` compatibility.
+
 ## [0.4.0] - 2026-10-31
 
 ### Added
