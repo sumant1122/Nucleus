@@ -132,13 +132,16 @@ pub struct RunArgs {
     #[arg(long)]
     pub ip: Option<String>,
 
-    /// Bridge network to use
+    /// Bridge network to use (use "none" to disable bridge networking)
     #[arg(long, default_value = "br0")]
     pub network: String,
 
-    /// Allowed outbound destinations (CIDR or IP) when network policy is allowlist.
-    /// Empty means no restrictions (when network is not "none").
-    #[arg(long, default_value = "")]
+    /// Network egress policy: none, allowlist, or open
+    #[arg(long)]
+    pub network_policy: Option<String>,
+
+    /// Allowed outbound destinations (IPv4 address or CIDR) when network policy is allowlist
+    #[arg(long)]
     pub network_allowlist: Vec<String>,
 
     /// Subnet used when creating the bridge (CIDR, e.g. 10.0.0.1/24).
@@ -205,4 +208,48 @@ pub struct RunArgs {
     /// Mount the root filesystem as read-only
     #[arg(long)]
     pub readonly: bool,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_run_args_network_allowlist_defaults_to_empty() {
+        let parsed = NucleusArgs::try_parse_from(["Nucleus", "run", "--name", "box", "true"])
+            .expect("valid run args");
+        let Some(Commands::Run(run)) = parsed.command else {
+            panic!("expected Run subcommand");
+        };
+        assert!(
+            run.network_allowlist.is_empty(),
+            "omitted --network-allowlist must default to empty, got {:?}",
+            run.network_allowlist
+        );
+        assert_eq!(run.network, "br0");
+        assert_eq!(run.network_policy, None);
+    }
+
+    #[test]
+    fn test_run_args_parses_network_policy_and_multiple_allowlist_flags() {
+        let parsed = NucleusArgs::try_parse_from([
+            "Nucleus",
+            "run",
+            "--name",
+            "box",
+            "--network-policy",
+            "allowlist",
+            "--network-allowlist",
+            "1.1.1.1",
+            "--network-allowlist",
+            "10.0.0.0/24",
+            "true",
+        ])
+        .expect("valid run args");
+        let Some(Commands::Run(run)) = parsed.command else {
+            panic!("expected Run subcommand");
+        };
+        assert_eq!(run.network_policy.as_deref(), Some("allowlist"));
+        assert_eq!(run.network_allowlist, vec!["1.1.1.1", "10.0.0.0/24"]);
+    }
 }

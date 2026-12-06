@@ -61,6 +61,17 @@ impl AppState {
     }
 }
 
+/// Convert a core network policy to the API policy and allowlist.
+fn core_to_api_network(policy: &CoreNetworkPolicy) -> (NetworkPolicy, Vec<String>) {
+    match policy {
+        CoreNetworkPolicy::None => (NetworkPolicy::None, vec![]),
+        CoreNetworkPolicy::Allowlist { destinations } => {
+            (NetworkPolicy::Allowlist, destinations.clone())
+        }
+        CoreNetworkPolicy::Open => (NetworkPolicy::Open, vec![]),
+    }
+}
+
 /// Convert a SandboxSpec into a nucleus-core ContainerConfig.
 fn spec_to_config(spec: &SandboxSpec) -> ContainerConfig {
     ContainerConfig {
@@ -77,7 +88,7 @@ fn spec_to_config(spec: &SandboxSpec) -> ContainerConfig {
         network: match spec.network {
             nucleus_api::NetworkPolicy::None => CoreNetworkPolicy::None,
             nucleus_api::NetworkPolicy::Allowlist => CoreNetworkPolicy::Allowlist {
-                destinations: vec![],
+                destinations: spec.network_allowlist.clone(),
             },
             nucleus_api::NetworkPolicy::Open => CoreNetworkPolicy::Open,
         },
@@ -85,6 +96,35 @@ fn spec_to_config(spec: &SandboxSpec) -> ContainerConfig {
         ports: vec![],
         volumes: vec![],
         created_at: 0,
+    }
+}
+
+/// Build a stopped `Sandbox` view directly from persisted `ContainerConfig`.
+fn config_to_stopped_sandbox(config: &ContainerConfig) -> Sandbox {
+    let (network, network_allowlist) = core_to_api_network(&config.network);
+    Sandbox {
+        id: config.name.clone(),
+        image: config.image.clone(),
+        status: SandboxStatus::Stopped,
+        pid: None,
+        ip: None,
+        memory: if config.memory.is_empty() {
+            None
+        } else {
+            Some(config.memory.clone())
+        },
+        cpus: config.cpus,
+        pids_limit: config.pids_limit,
+        network,
+        network_allowlist,
+        created_at: chrono::DateTime::from_timestamp(config.created_at as i64, 0)
+            .unwrap_or_else(chrono::Utc::now),
+        started_at: None,
+        stopped_at: None,
+        exit_code: None,
+        ttl_seconds: None,
+        idle_timeout_seconds: None,
+        labels: HashMap::new(),
     }
 }
 
@@ -100,6 +140,10 @@ fn state_to_sandbox(state: &ContainerState, config: Option<&ContainerConfig>) ->
     let created_at = config
         .and_then(|c| chrono::DateTime::from_timestamp(c.created_at as i64, 0))
         .unwrap_or_else(chrono::Utc::now);
+
+    let (network, network_allowlist) = config
+        .map(|c| core_to_api_network(&c.network))
+        .unwrap_or((nucleus_api::NetworkPolicy::None, vec![]));
 
     Sandbox {
         id: state.name.clone(),
@@ -120,13 +164,8 @@ fn state_to_sandbox(state: &ContainerState, config: Option<&ContainerConfig>) ->
         }),
         cpus: config.and_then(|c| c.cpus),
         pids_limit: config.and_then(|c| c.pids_limit),
-        network: config
-            .map(|c| match &c.network {
-                CoreNetworkPolicy::None => nucleus_api::NetworkPolicy::None,
-                CoreNetworkPolicy::Allowlist { .. } => nucleus_api::NetworkPolicy::Allowlist,
-                CoreNetworkPolicy::Open => nucleus_api::NetworkPolicy::Open,
-            })
-            .unwrap_or(nucleus_api::NetworkPolicy::None),
+        network,
+        network_allowlist,
         created_at,
         started_at: if state.started_at == 0 {
             None
@@ -153,6 +192,11 @@ async fn create_sandbox(
     State(state): State<AppState>,
     Json(spec): Json<SandboxSpec>,
 ) -> Result<Json<Sandbox>, StatusCode> {
+    if !spec.network_allowlist.is_empty() && spec.network != NetworkPolicy::Allowlist {
+        error!("rejecting sandbox create: network_allowlist requires network policy 'allowlist'");
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
     let mut config = spec_to_config(&spec);
     config.created_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -164,6 +208,7 @@ async fn create_sandbox(
         StatusCode::INTERNAL_SERVER_ERROR
     })?;
 
+    let (network, network_allowlist) = core_to_api_network(&config.network);
     let sandbox = Sandbox {
         id: config.name.clone(),
         image: config.image.clone(),
@@ -177,7 +222,8 @@ async fn create_sandbox(
         },
         cpus: config.cpus,
         pids_limit: config.pids_limit,
-        network: spec.network,
+        network,
+        network_allowlist,
         created_at: chrono::DateTime::from_timestamp(config.created_at as i64, 0)
             .unwrap_or_else(chrono::Utc::now),
         started_at: None,
@@ -203,29 +249,7 @@ async fn list_sandboxes(
         let state = get_container_state(&config.name).unwrap_or(None);
         let sandbox = match state {
             Some(s) => state_to_sandbox(&s, Some(config)),
-            None => Sandbox {
-                id: config.name.clone(),
-                image: config.image.clone(),
-                status: SandboxStatus::Stopped,
-                pid: None,
-                ip: None,
-                memory: if config.memory.is_empty() {
-                    None
-                } else {
-                    Some(config.memory.clone())
-                },
-                cpus: config.cpus,
-                pids_limit: config.pids_limit,
-                network: NetworkPolicy::None,
-                created_at: chrono::DateTime::from_timestamp(config.created_at as i64, 0)
-                    .unwrap_or_else(chrono::Utc::now),
-                started_at: None,
-                stopped_at: None,
-                exit_code: None,
-                ttl_seconds: None,
-                idle_timeout_seconds: None,
-                labels: HashMap::new(),
-            },
+            None => config_to_stopped_sandbox(config),
         };
         sandboxes.push(sandbox);
     }
@@ -246,29 +270,7 @@ async fn get_sandbox(
 
     let sandbox = match state {
         Some(s) => state_to_sandbox(&s, Some(&config)),
-        None => Sandbox {
-            id: config.name.clone(),
-            image: config.image.clone(),
-            status: SandboxStatus::Stopped,
-            pid: None,
-            ip: None,
-            memory: if config.memory.is_empty() {
-                None
-            } else {
-                Some(config.memory.clone())
-            },
-            cpus: config.cpus,
-            pids_limit: config.pids_limit,
-            network: NetworkPolicy::None,
-            created_at: chrono::DateTime::from_timestamp(config.created_at as i64, 0)
-                .unwrap_or_else(chrono::Utc::now),
-            started_at: None,
-            stopped_at: None,
-            exit_code: None,
-            ttl_seconds: None,
-            idle_timeout_seconds: None,
-            labels: HashMap::new(),
-        },
+        None => config_to_stopped_sandbox(&config),
     };
 
     Ok(Json(sandbox))
@@ -586,4 +588,50 @@ async fn main() -> anyhow::Result<()> {
         .await
         .map_err(|e| anyhow::anyhow!("server error: {e:#}"))?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_spec_to_config_preserves_allowlist() {
+        let spec: SandboxSpec = serde_json::from_str(
+            r#"{"image":"alpine","network":"allowlist","network_allowlist":["3.214.224.0/24","1.1.1.1"]}"#,
+        )
+        .unwrap();
+        let config = spec_to_config(&spec);
+        assert_eq!(
+            config.network,
+            CoreNetworkPolicy::Allowlist {
+                destinations: vec!["3.214.224.0/24".to_string(), "1.1.1.1".to_string()],
+            }
+        );
+    }
+
+    #[test]
+    fn test_stopped_sandbox_preserves_network_policy() {
+        let config = ContainerConfig {
+            name: "sbx-1".to_string(),
+            image: "alpine".to_string(),
+            command: vec!["sleep".to_string(), "60".to_string()],
+            env: vec![],
+            workdir: None,
+            memory: "512M".to_string(),
+            cpus: None,
+            pids_limit: None,
+            rootless: false,
+            readonly: false,
+            network: CoreNetworkPolicy::Allowlist {
+                destinations: vec!["1.1.1.1".to_string()],
+            },
+            ip: None,
+            ports: vec![],
+            volumes: vec![],
+            created_at: 1_700_000_000,
+        };
+        let sandbox = config_to_stopped_sandbox(&config);
+        assert_eq!(sandbox.network, NetworkPolicy::Allowlist);
+        assert_eq!(sandbox.network_allowlist, vec!["1.1.1.1".to_string()]);
+    }
 }

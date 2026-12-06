@@ -104,6 +104,9 @@ pub fn parse_ipv4(s: &str) -> Result<u32> {
         if count == 4 {
             bail!("invalid IPv4 address '{s}': too many octets");
         }
+        if part.is_empty() || !part.bytes().all(|b| b.is_ascii_digit()) {
+            bail!("invalid IPv4 address '{s}': expected numeric octets");
+        }
         let octet: u32 = part
             .parse()
             .with_context(|| format!("invalid IPv4 address '{s}'"))?;
@@ -117,6 +120,43 @@ pub fn parse_ipv4(s: &str) -> Result<u32> {
         bail!("invalid IPv4 address '{s}': expected 4 octets");
     }
     Ok((octets[0] << 24) | (octets[1] << 16) | (octets[2] << 8) | octets[3])
+}
+
+/// Parses an allowlist destination (single IPv4 address or IPv4 CIDR block).
+///
+/// Unlike bridge subnets, allowlist CIDRs may use any prefix length `0..=32`
+/// (e.g. `0.0.0.0/0` or `10.0.0.5/32`). Host bits on CIDRs are masked off.
+pub fn parse_allowlist_destination(spec: &str) -> Result<String> {
+    let trimmed = spec.trim();
+    if trimmed.is_empty() {
+        bail!("allowlist destination must not be empty");
+    }
+    if trimmed.starts_with('-')
+        || trimmed.chars().any(char::is_whitespace)
+        || trimmed.contains('\0')
+    {
+        bail!("invalid allowlist destination '{spec}': expected IPv4 address or CIDR");
+    }
+
+    if let Some((addr_str, prefix_str)) = trimmed.split_once('/') {
+        let addr = parse_ipv4(addr_str)
+            .with_context(|| format!("invalid allowlist destination '{spec}'"))?;
+        if prefix_str.is_empty() || !prefix_str.bytes().all(|b| b.is_ascii_digit()) {
+            bail!("invalid allowlist destination '{spec}': invalid CIDR prefix '{prefix_str}'");
+        }
+        let prefix: u8 = prefix_str.parse().with_context(|| {
+            format!("invalid allowlist destination '{spec}': invalid CIDR prefix")
+        })?;
+        if prefix > 32 {
+            bail!("invalid allowlist destination '{spec}': prefix /{prefix} must be 0-32");
+        }
+        let masked = addr & mask_for(prefix);
+        Ok(format!("{}/{prefix}", u32_to_ip(masked)))
+    } else {
+        let addr = parse_ipv4(trimmed)
+            .with_context(|| format!("invalid allowlist destination '{spec}'"))?;
+        Ok(u32_to_ip(addr))
+    }
 }
 
 /// Formats a host-order integer as a dotted-quad IPv4 address.
@@ -311,6 +351,8 @@ fn iptables_rule(op: &str, table: &str, chain: &str, rule: &[String]) -> Result<
 
 /// Name of the filter chain Nucleus owns.
 pub const CHAIN_FORWARD: &str = "NUCLEUS-FORWARD";
+/// Prefix for per-container egress policy chains.
+pub const CONTAINER_CHAIN_PREFIX: &str = "NUCLEUS-FW-";
 /// Name of the nat PREROUTING chain Nucleus owns.
 pub const CHAIN_PREROUTING: &str = "NUCLEUS-PREROUTING";
 /// Name of the nat POSTROUTING chain Nucleus owns.
@@ -322,6 +364,18 @@ pub const OWNED_CHAINS: &[(&str, &str)] = &[
     ("nat", CHAIN_PREROUTING),
     ("nat", CHAIN_POSTROUTING),
 ];
+
+/// Returns the deterministic iptables chain name for a container's egress policy.
+///
+/// Stays well under the kernel's 28-character chain-name limit while avoiding
+/// collisions across containers with long shared prefixes.
+pub fn container_forward_chain(name: &str) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in name.bytes() {
+        hash = (hash ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("{CONTAINER_CHAIN_PREFIX}{:012x}", hash & 0xffff_ffff_ffff)
+}
 
 /// Returns true when a chain exists in the given table.
 pub fn chain_exists(table: &str, chain: &str) -> bool {
@@ -393,7 +447,8 @@ pub fn ensure_chains() -> Result<()> {
     Ok(())
 }
 
-/// Flushes every rule from the Nucleus chains, leaving the chains in place.
+/// Flushes every rule from the Nucleus chains, leaving the core chains in place,
+/// and removes any orphaned per-container policy chains.
 ///
 /// Intended for recovering a host after an unclean shutdown; it does not remove
 /// the hooks, so the next `nucleus run` works without further setup.
@@ -406,7 +461,150 @@ pub fn flush_chains() -> Result<()> {
         let args = vec![s("-t"), (*table).to_string(), s("-F"), (*chain).to_string()];
         iptables(&args).with_context(|| format!("Failed to flush chain {chain}"))?;
     }
+
+    // Remove per-container policy chains now that NUCLEUS-FORWARD jumps are gone.
+    if let Ok(output) = Command::new("iptables")
+        .args(["-t", "filter", "-S"])
+        .output()
+        && output.status.success()
+    {
+        let stdout = String::from_utf8_lossy(&output.stdout);
+        for line in stdout.lines() {
+            if let Some(chain) = line.strip_prefix("-N ")
+                && chain.starts_with(CONTAINER_CHAIN_PREFIX)
+            {
+                let _ = iptables(&[s("-t"), s("filter"), s("-F"), chain.to_string()]);
+                let _ = iptables(&[s("-t"), s("filter"), s("-X"), chain.to_string()]);
+            }
+        }
+    }
     Ok(())
+}
+
+/// Ensures a chain exists in the given table, handling concurrent creation.
+fn ensure_chain(table: &str, chain: &str) -> Result<()> {
+    if chain_exists(table, chain) {
+        return Ok(());
+    }
+    let created = iptables(&[s("-t"), table.to_string(), s("-N"), chain.to_string()]);
+    if let Err(e) = created
+        && !chain_exists(table, chain)
+    {
+        return Err(e)
+            .with_context(|| format!("Failed to create iptables chain {chain} in table {table}"));
+    }
+    Ok(())
+}
+
+/// Inserts a rule at 1-based position `pos` in a chain.
+fn insert_iptables_rule(table: &str, chain: &str, pos: usize, rule: &[String]) -> Result<()> {
+    let mut args = Vec::with_capacity(rule.len() + 5);
+    args.push(s("-t"));
+    args.push(table.to_string());
+    args.push(s("-I"));
+    args.push(chain.to_string());
+    args.push(pos.to_string());
+    args.extend_from_slice(rule);
+    iptables(&args)
+}
+
+/// Builds the rules placed inside a container's egress allowlist chain.
+pub fn allowlist_chain_rules(destinations: &[String]) -> Vec<Vec<String>> {
+    let mut rules = vec![vec![
+        s("-m"),
+        s("state"),
+        s("--state"),
+        s("ESTABLISHED,RELATED"),
+        s("-j"),
+        s("ACCEPT"),
+    ]];
+
+    let mut seen = std::collections::HashSet::new();
+    for dest in destinations {
+        if seen.insert(dest.as_str()) {
+            rules.push(vec![s("-d"), dest.clone(), s("-j"), s("ACCEPT")]);
+        }
+    }
+
+    // Default deny: terminal DROP ensures traffic never returns to NUCLEUS-FORWARD
+    // to match bridge-wide ACCEPT rules used by Open containers.
+    rules.push(vec![s("-j"), s("DROP")]);
+    rules
+}
+
+/// Builds the jump rule in `NUCLEUS-FORWARD` sending a container's outbound
+/// traffic to its dedicated policy chain.
+pub fn allowlist_jump_rule(container_ip: &str, chain: &str) -> Vec<String> {
+    vec![
+        s("-s"),
+        container_ip.to_string(),
+        s("-j"),
+        chain.to_string(),
+    ]
+}
+
+/// Installs a dedicated per-container allowlist chain and hooks it at the head
+/// of `NUCLEUS-FORWARD` so it precedes any bridge-wide `Open` rules.
+pub fn apply_container_allowlist(
+    name: &str,
+    container_ip: &str,
+    destinations: &[String],
+) -> Result<()> {
+    let chain = container_forward_chain(name);
+    ensure_chain("filter", &chain)?;
+    iptables(&[s("-t"), s("filter"), s("-F"), chain.clone()])
+        .with_context(|| format!("Failed to flush chain {chain}"))?;
+
+    for rule in allowlist_chain_rules(destinations) {
+        iptables_rule("-A", "filter", &chain, &rule)?;
+    }
+
+    // Remove any stale jump before inserting at position 1 so the jump stays
+    // ahead of bridge-wide ACCEPT rules in NUCLEUS-FORWARD.
+    remove_jumps_to_chain(&chain);
+    let jump = allowlist_jump_rule(container_ip, &chain);
+    insert_iptables_rule("filter", CHAIN_FORWARD, 1, &jump)?;
+    Ok(())
+}
+
+/// Removes all jump rules in `NUCLEUS-FORWARD` targeting `chain`.
+fn remove_jumps_to_chain(chain: &str) {
+    let Ok(output) = Command::new("iptables")
+        .args(["-t", "filter", "-S", CHAIN_FORWARD])
+        .output()
+    else {
+        return;
+    };
+    if !output.status.success() {
+        return;
+    }
+
+    let target_suffix = format!("-j {chain}");
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    for line in stdout.lines() {
+        if line.ends_with(&target_suffix)
+            && let Some(rest) = line.strip_prefix(&format!("-A {CHAIN_FORWARD} "))
+        {
+            let tokens: Vec<&str> = rest.split_whitespace().collect();
+            let mut del = vec!["-t", "filter", "-D", CHAIN_FORWARD];
+            del.extend_from_slice(&tokens);
+            try_command("iptables", &del);
+        }
+    }
+}
+
+/// Removes a container's per-container policy chain and any jump rules into it.
+pub fn remove_container_firewall(name: &str, container_ip: &str) {
+    let chain = container_forward_chain(name);
+    if !container_ip.is_empty() {
+        let jump = allowlist_jump_rule(container_ip, &chain);
+        remove_iptables_rule("filter", CHAIN_FORWARD, &jump);
+    }
+    remove_jumps_to_chain(&chain);
+    if chain_exists("filter", &chain) {
+        let _ = iptables(&[s("-t"), s("filter"), s("-F"), chain.clone()]);
+        let _ = iptables(&[s("-t"), s("filter"), s("-X"), chain]);
+    }
 }
 
 /// Adds a rule to a chain only if an identical rule is not already present.
@@ -683,5 +881,80 @@ mod tests {
             let m = parse_port_mapping(spec).unwrap();
             assert_eq!(parse_port_mapping(&m.to_string()).unwrap(), m);
         }
+    }
+
+    #[test]
+    fn test_parse_allowlist_destination_accepts_ip_and_cidr() {
+        assert_eq!(parse_allowlist_destination("1.1.1.1").unwrap(), "1.1.1.1");
+        assert_eq!(
+            parse_allowlist_destination(" 3.214.224.7/24 ").unwrap(),
+            "3.214.224.0/24"
+        );
+        assert_eq!(
+            parse_allowlist_destination("0.0.0.0/0").unwrap(),
+            "0.0.0.0/0"
+        );
+        assert_eq!(
+            parse_allowlist_destination("10.0.0.5/32").unwrap(),
+            "10.0.0.5/32"
+        );
+    }
+
+    #[test]
+    fn test_parse_allowlist_destination_rejects_invalid() {
+        for bad in [
+            "",
+            "   ",
+            "-j",
+            "-s 0/0",
+            "example.com",
+            "1.2.3.4/33",
+            "1.2.3.4/abc",
+            "999.0.0.1",
+            "+1.2.3.4",
+            "1.2.3.4 -j ACCEPT",
+        ] {
+            assert!(
+                parse_allowlist_destination(bad).is_err(),
+                "expected '{bad}' to be rejected"
+            );
+        }
+    }
+
+    #[test]
+    fn test_container_forward_chain_is_valid_and_unique() {
+        let c1 = container_forward_chain("my-very-long-sandbox-name-1");
+        let c2 = container_forward_chain("my-very-long-sandbox-name-2");
+        assert!(c1.starts_with(CONTAINER_CHAIN_PREFIX));
+        assert!(c1.len() <= 28, "chain name too long: {c1}");
+        assert_ne!(c1, c2);
+    }
+
+    #[test]
+    fn test_allowlist_chain_rules_enforce_default_deny_and_dedup() {
+        let empty = allowlist_chain_rules(&[]);
+        assert_eq!(empty.len(), 2);
+        assert_eq!(
+            empty[0],
+            vec![
+                "-m",
+                "state",
+                "--state",
+                "ESTABLISHED,RELATED",
+                "-j",
+                "ACCEPT"
+            ]
+        );
+        assert_eq!(empty[1], vec!["-j", "DROP"]);
+
+        let rules = allowlist_chain_rules(&[
+            "1.1.1.1".to_string(),
+            "1.1.1.1".to_string(),
+            "10.0.0.0/24".to_string(),
+        ]);
+        assert_eq!(rules.len(), 4);
+        assert_eq!(rules[1], vec!["-d", "1.1.1.1", "-j", "ACCEPT"]);
+        assert_eq!(rules[2], vec!["-d", "10.0.0.0/24", "-j", "ACCEPT"]);
+        assert_eq!(rules[3], vec!["-j", "DROP"]);
     }
 }

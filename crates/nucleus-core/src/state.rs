@@ -53,6 +53,9 @@ pub struct ContainerState {
     /// Unix timestamp of container start.
     #[serde(default)]
     pub started_at: u64,
+    /// Active network policy for the container.
+    #[serde(default)]
+    pub network_policy: Option<NetworkPolicy>,
 }
 
 impl ContainerState {
@@ -361,6 +364,7 @@ mod tests {
             init_pid: Some(1235),
             cgroup_path: cgroup_dir_for("web"),
             started_at: 1_700_000_000,
+            network_policy: Some(NetworkPolicy::Open),
         }
     }
 

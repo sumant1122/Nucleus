@@ -9,29 +9,51 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+fn default_image() -> String {
+    "alpine".to_string()
+}
+
 /// A sandbox specification describing how a sandbox should be created.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SandboxSpec {
+    #[serde(default)]
     pub id: Option<String>,
+    #[serde(default = "default_image")]
     pub image: String,
+    #[serde(default)]
     pub command: Vec<String>,
+    #[serde(default)]
     pub env: Vec<String>,
+    #[serde(default)]
     pub workdir: Option<String>,
+    #[serde(default)]
     pub memory: Option<String>,
+    #[serde(default)]
     pub cpus: Option<f64>,
+    #[serde(default)]
     pub pids_limit: Option<u32>,
+    #[serde(default)]
     pub rootless: bool,
+    #[serde(default)]
     pub readonly: bool,
+    #[serde(default)]
     pub network: NetworkPolicy,
+    #[serde(default)]
+    pub network_allowlist: Vec<String>,
+    #[serde(default)]
     pub ttl_seconds: Option<u64>,
+    #[serde(default)]
     pub idle_timeout_seconds: Option<u64>,
+    #[serde(default)]
     pub labels: std::collections::HashMap<String, String>,
 }
 
 /// Network access policy for a sandbox.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
 pub enum NetworkPolicy {
     /// No network access except loopback.
+    #[default]
     None,
     /// Allowlisted outbound destinations only.
     Allowlist,
@@ -62,6 +84,8 @@ pub struct Sandbox {
     pub cpus: Option<f64>,
     pub pids_limit: Option<u32>,
     pub network: NetworkPolicy,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub network_allowlist: Vec<String>,
     pub created_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
     pub stopped_at: Option<DateTime<Utc>>,
@@ -75,6 +99,7 @@ pub struct Sandbox {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExecRequest {
     pub command: Vec<String>,
+    #[serde(default)]
     pub env: Vec<String>,
     pub workdir: Option<String>,
     /// Per-command timeout in seconds.
@@ -111,6 +136,7 @@ pub enum ExecEvent {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct StreamExecRequest {
     pub command: Vec<String>,
+    #[serde(default)]
     pub env: Vec<String>,
     pub workdir: Option<String>,
     /// Per-command timeout in seconds.
@@ -247,6 +273,7 @@ mod tests {
             rootless: false,
             readonly: false,
             network: NetworkPolicy::None,
+            network_allowlist: vec![],
             ttl_seconds: Some(3600),
             idle_timeout_seconds: Some(300),
             labels: std::collections::HashMap::new(),
@@ -255,5 +282,23 @@ mod tests {
         let parsed: SandboxSpec = serde_json::from_str(&json).unwrap();
         assert_eq!(parsed.image, spec.image);
         assert_eq!(parsed.memory, spec.memory);
+    }
+
+    #[test]
+    fn test_sandbox_spec_minimal_and_allowlist_deserialization() {
+        let json = r#"{"image": "alpine", "network": "allowlist", "network_allowlist": ["3.214.224.0/24", "185.125.190.0/24"]}"#;
+        let parsed: SandboxSpec = serde_json::from_str(json).unwrap();
+        assert_eq!(parsed.image, "alpine");
+        assert_eq!(parsed.network, NetworkPolicy::Allowlist);
+        assert_eq!(
+            parsed.network_allowlist,
+            vec!["3.214.224.0/24", "185.125.190.0/24"]
+        );
+        assert!(!parsed.rootless);
+        assert!(parsed.command.is_empty());
+
+        let empty: SandboxSpec = serde_json::from_str("{}").unwrap();
+        assert_eq!(empty.image, "alpine");
+        assert_eq!(empty.network, NetworkPolicy::None);
     }
 }

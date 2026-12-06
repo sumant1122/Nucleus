@@ -89,6 +89,77 @@ pub struct ParsedRun {
     pub cpus: Option<f64>,
     pub pids_limit: Option<u32>,
     pub subnet: Ipv4Net,
+    pub network_policy: state::NetworkPolicy,
+}
+
+/// Resolves and validates the effective network policy from CLI/config flags.
+fn resolve_network_policy(args: &RunArgs, allowlist: &[String]) -> Result<state::NetworkPolicy> {
+    let network_disabled_by_name =
+        args.network.trim().is_empty() || args.network.eq_ignore_ascii_case("none");
+
+    match args.network_policy.as_deref().map(str::trim) {
+        None => {
+            if args.rootless {
+                if !allowlist.is_empty() {
+                    bail!(
+                        "Network allowlist is not supported in rootless mode: no network namespace is attached"
+                    );
+                }
+                return Ok(state::NetworkPolicy::None);
+            }
+            if network_disabled_by_name {
+                if !allowlist.is_empty() {
+                    bail!("--network-allowlist cannot be used when --network is disabled");
+                }
+                return Ok(state::NetworkPolicy::None);
+            }
+            if allowlist.is_empty() {
+                Ok(state::NetworkPolicy::Open)
+            } else {
+                Ok(state::NetworkPolicy::Allowlist {
+                    destinations: allowlist.to_vec(),
+                })
+            }
+        }
+        Some(mode) => match mode.to_ascii_lowercase().as_str() {
+            "none" => {
+                if !allowlist.is_empty() {
+                    bail!("--network-allowlist cannot be used with --network-policy none");
+                }
+                Ok(state::NetworkPolicy::None)
+            }
+            "allowlist" => {
+                if args.rootless {
+                    bail!(
+                        "Network policy 'allowlist' is not supported in rootless mode: no network namespace is attached"
+                    );
+                }
+                if network_disabled_by_name {
+                    bail!("--network-policy allowlist cannot be used when --network is disabled");
+                }
+                Ok(state::NetworkPolicy::Allowlist {
+                    destinations: allowlist.to_vec(),
+                })
+            }
+            "open" => {
+                if args.rootless {
+                    bail!(
+                        "Network policy 'open' is not supported in rootless mode: no network namespace is attached"
+                    );
+                }
+                if network_disabled_by_name {
+                    bail!("--network-policy open cannot be used when --network is disabled");
+                }
+                if !allowlist.is_empty() {
+                    bail!("--network-allowlist cannot be used with --network-policy open");
+                }
+                Ok(state::NetworkPolicy::Open)
+            }
+            other => {
+                bail!("Invalid --network-policy '{other}': expected 'none', 'allowlist', or 'open'")
+            }
+        },
+    }
 }
 
 /// Parses and validates every user-supplied specification in `args`.
@@ -151,6 +222,22 @@ pub fn validate_run_args(args: &RunArgs) -> Result<ParsedRun> {
     let subnet = Ipv4Net::parse_cidr(&args.subnet)
         .with_context(|| format!("Invalid subnet '{}'", args.subnet))?;
 
+    let allowlist: Vec<String> = args
+        .network_allowlist
+        .iter()
+        .map(|d| net::parse_allowlist_destination(d))
+        .collect::<Result<Vec<_>>>()
+        .context("Invalid network allowlist destination")?;
+
+    let network_policy = resolve_network_policy(args, &allowlist)?;
+
+    if !ports.is_empty() && !args.rootless && matches!(network_policy, state::NetworkPolicy::None) {
+        bail!("Port mapping is not supported when network policy is 'none'");
+    }
+    if args.ip.is_some() && !args.rootless && matches!(network_policy, state::NetworkPolicy::None) {
+        bail!("--ip cannot be used when network policy is 'none'");
+    }
+
     Ok(ParsedRun {
         memory,
         ports,
@@ -158,6 +245,7 @@ pub fn validate_run_args(args: &RunArgs) -> Result<ParsedRun> {
         cpus: args.cpus,
         pids_limit: args.pids_limit,
         subnet,
+        network_policy,
     })
 }
 
@@ -170,6 +258,7 @@ pub fn run_parent_orchestrator(args: RunArgs, parsed: ParsedRun) -> Result<()> {
         cpus,
         pids_limit,
         subnet: requested_subnet,
+        network_policy,
     } = parsed;
 
     if state::get_container_state(&args.name)?.is_some() {
@@ -184,11 +273,14 @@ pub fn run_parent_orchestrator(args: RunArgs, parsed: ParsedRun) -> Result<()> {
         args.name
     );
 
+    let has_bridge_network =
+        !args.rootless && !matches!(network_policy, state::NetworkPolicy::None);
+
     // 1. Host networking: resolve the bridge and its subnet before IPAM so
     // allocation and routing agree on the same network.
     let mut subnet = requested_subnet;
 
-    if !args.rootless && !args.network.is_empty() {
+    if has_bridge_network {
         net::ensure_bridge(&args.network, &subnet)
             .with_context(|| format!("Failed to set up bridge '{}'", args.network))?;
         // An existing bridge keeps its own address, which is authoritative.
@@ -198,35 +290,38 @@ pub fn run_parent_orchestrator(args: RunArgs, parsed: ParsedRun) -> Result<()> {
     }
 
     // 2. IPAM: Determine IP
-    let container_ip = match &args.ip {
-        Some(ip) => {
-            let requested = ip.trim();
-            let parsed_ip = net::parse_ipv4(requested)
-                .with_context(|| format!("Invalid --ip '{requested}'"))?;
-            if !subnet.contains(parsed_ip) {
-                bail!(
-                    "--ip '{requested}' is outside the container subnet {}",
-                    subnet.cidr()
-                );
+    let container_ip = if has_bridge_network {
+        let ip = match &args.ip {
+            Some(ip) => {
+                let requested = ip.trim();
+                let parsed_ip = net::parse_ipv4(requested)
+                    .with_context(|| format!("Invalid --ip '{requested}'"))?;
+                if !subnet.contains(parsed_ip) {
+                    bail!(
+                        "--ip '{requested}' is outside the container subnet {}",
+                        subnet.cidr()
+                    );
+                }
+                if parsed_ip == subnet.network() || parsed_ip == subnet.broadcast() {
+                    bail!("--ip '{requested}' is not a valid host address");
+                }
+                if parsed_ip == subnet.gateway() {
+                    bail!("--ip '{requested}' conflicts with the bridge gateway address");
+                }
+                if is_ip_in_use(requested)? {
+                    bail!("--ip '{requested}' is already assigned to a running container");
+                }
+                requested.to_string()
             }
-            if parsed_ip == subnet.network() || parsed_ip == subnet.broadcast() {
-                bail!("--ip '{requested}' is not a valid host address");
-            }
-            if parsed_ip == subnet.gateway() {
-                bail!("--ip '{requested}' conflicts with the bridge gateway address");
-            }
-            if is_ip_in_use(requested)? {
-                bail!("--ip '{requested}' is already assigned to a running container");
-            }
-            requested.to_string()
-        }
-        None => allocate_ip(&subnet).context("Failed to auto-allocate IP")?,
+            None => allocate_ip(&subnet).context("Failed to auto-allocate IP")?,
+        };
+        println!("[Nucleus] Assigned IP: {} on {}", ip, subnet.cidr());
+        ip
+    } else if args.rootless {
+        args.ip.clone().unwrap_or_default()
+    } else {
+        String::new()
     };
-    println!(
-        "[Nucleus] Assigned IP: {} on {}",
-        container_ip,
-        subnet.cidr()
-    );
 
     // 3. Sync pipes: one to release the child, one to receive its startup
     // status. They are separate because both ends are inherited across the
@@ -234,7 +329,11 @@ pub fn run_parent_orchestrator(args: RunArgs, parsed: ParsedRun) -> Result<()> {
     let (reader, writer) = pipe().context("Failed to create sync pipe")?;
     let (status_reader, status_writer) = pipe().context("Failed to create startup status pipe")?;
 
-    let (v_host, v_child) = generate_veth_names(&args.name);
+    let (v_host, v_child) = if has_bridge_network {
+        generate_veth_names(&args.name)
+    } else {
+        (String::new(), String::new())
+    };
     let cgroup_path = cgroup_dir_for(&args.name);
 
     // From here on, any failure tears down whatever was created.
@@ -330,8 +429,9 @@ pub fn run_parent_orchestrator(args: RunArgs, parsed: ParsedRun) -> Result<()> {
 
     let pid = child.id() as i32;
 
-    // 5. Networking: attach the container end of the veth pair.
-    if !args.rootless {
+    // 5. Networking: attach the container end of the veth pair, or bring up
+    // loopback only when network policy is `none`.
+    if has_bridge_network {
         let pid_str = pid.to_string();
         crate::utils::run_command(
             "ip",
@@ -344,6 +444,8 @@ pub fn run_parent_orchestrator(args: RunArgs, parsed: ParsedRun) -> Result<()> {
         crate::utils::run_command("ip", &["link", "set", &v_host, "up"])?;
 
         configure_container_network(&pid_str, &v_child, &container_ip, &subnet)?;
+    } else if !args.rootless {
+        configure_loopback_only(&pid.to_string())?;
     }
 
     // 6. Resource limits (Cgroups v2)
@@ -351,8 +453,8 @@ pub fn run_parent_orchestrator(args: RunArgs, parsed: ParsedRun) -> Result<()> {
         apply_resource_limits(&cgroup_path, pid, memory, cpus, pids_limit)?;
     }
 
-    // 7. Port publishing
-    if !args.rootless && !args.network.is_empty() {
+    // 7. Port publishing and egress policy
+    if has_bridge_network {
         net::enable_ip_forwarding()?;
         // Claim our own chains before adding any rules, so nothing is ever
         // written directly into the host's FORWARD/PREROUTING/POSTROUTING.
@@ -363,9 +465,10 @@ pub fn run_parent_orchestrator(args: RunArgs, parsed: ParsedRun) -> Result<()> {
                 .with_context(|| format!("Failed to publish port mapping '{mapping}'"))?;
         }
 
-        // Apply network allowlist: deny outbound traffic to non-allowlisted destinations.
-        if !args.network_allowlist.is_empty() {
-            apply_network_allowlist(&args.network, &args.network_allowlist, &container_ip)?;
+        // Apply network allowlist via a per-container chain inserted before the
+        // bridge-wide ACCEPT rule so allow/deny takes precedence.
+        if let state::NetworkPolicy::Allowlist { destinations } = &network_policy {
+            net::apply_container_allowlist(&args.name, &container_ip, destinations)?;
         }
     }
 
@@ -416,9 +519,23 @@ pub fn run_parent_orchestrator(args: RunArgs, parsed: ParsedRun) -> Result<()> {
         name: args.name.clone(),
         pid,
         ip: container_ip.clone(),
-        gateway: subnet.gateway_str(),
-        subnet: subnet.cidr(),
-        network: args.network.clone(),
+        gateway: if has_bridge_network {
+            subnet.gateway_str()
+        } else {
+            String::new()
+        },
+        subnet: if has_bridge_network {
+            subnet.cidr()
+        } else {
+            String::new()
+        },
+        network: if has_bridge_network {
+            args.network.clone()
+        } else if args.rootless {
+            String::new()
+        } else {
+            "none".to_string()
+        },
         veth_host: v_host.clone(),
         status: "Running".to_string(),
         ports: ports.clone(),
@@ -433,6 +550,7 @@ pub fn run_parent_orchestrator(args: RunArgs, parsed: ParsedRun) -> Result<()> {
         init_pid: discover_init_pid(pid),
         cgroup_path: cgroup_path.clone(),
         started_at,
+        network_policy: Some(network_policy),
     })?;
 
     if args.detach {
@@ -475,12 +593,14 @@ pub fn run_parent_orchestrator(args: RunArgs, parsed: ParsedRun) -> Result<()> {
 /// Converts a [`ContainerConfig`] into [`RunArgs`] for the orchestrator.
 /// Sandboxes always run detached so the caller can continue after start.
 fn config_to_run_args(config: &state::ContainerConfig) -> crate::args::RunArgs {
-    let (network, network_allowlist) = match &config.network {
-        state::NetworkPolicy::None => ("".to_string(), vec![]),
-        state::NetworkPolicy::Allowlist { destinations } => {
-            ("br0".to_string(), destinations.clone())
-        }
-        state::NetworkPolicy::Open => ("br0".to_string(), vec![]),
+    let (network, network_policy, network_allowlist) = match &config.network {
+        state::NetworkPolicy::None => ("none".to_string(), Some("none".to_string()), vec![]),
+        state::NetworkPolicy::Allowlist { destinations } => (
+            "br0".to_string(),
+            Some("allowlist".to_string()),
+            destinations.clone(),
+        ),
+        state::NetworkPolicy::Open => ("br0".to_string(), Some("open".to_string()), vec![]),
     };
 
     crate::args::RunArgs {
@@ -488,6 +608,7 @@ fn config_to_run_args(config: &state::ContainerConfig) -> crate::args::RunArgs {
         name: config.name.clone(),
         ip: config.ip.clone(),
         network,
+        network_policy,
         subnet: crate::net::DEFAULT_SUBNET.to_string(),
         memory: config.memory.clone(),
         cpus: config.cpus,
@@ -1069,49 +1190,13 @@ fn copy_dir_all(src: &std::path::Path, dst: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
-/// Applies network allowlist iptables rules for a sandbox.
-///
-/// Allows outbound traffic only to the listed destinations (CIDR or IP),
-/// and drops all other outbound traffic from the container.
-fn apply_network_allowlist(_bridge: &str, allowlist: &[String], container_ip: &str) -> Result<()> {
-    use crate::net::{CHAIN_FORWARD, ensure_iptables_rule};
-
-    // Allow established/related connections from the container.
-    let established = vec![
-        "-s".to_string(),
-        container_ip.to_string(),
-        "-m".to_string(),
-        "state".to_string(),
-        "--state".to_string(),
-        "ESTABLISHED,RELATED".to_string(),
-        "-j".to_string(),
-        "ACCEPT".to_string(),
-    ];
-    ensure_iptables_rule("filter", CHAIN_FORWARD, &established)?;
-
-    // Allow traffic to each allowlisted destination.
-    for dest in allowlist {
-        let rule = vec![
-            "-s".to_string(),
-            container_ip.to_string(),
-            "-d".to_string(),
-            dest.clone(),
-            "-j".to_string(),
-            "ACCEPT".to_string(),
-        ];
-        ensure_iptables_rule("filter", CHAIN_FORWARD, &rule)?;
-    }
-
-    // Drop all other outbound traffic from the container.
-    let drop_rule = vec![
-        "-s".to_string(),
-        container_ip.to_string(),
-        "-j".to_string(),
-        "DROP".to_string(),
-    ];
-    ensure_iptables_rule("filter", CHAIN_FORWARD, &drop_rule)?;
-
-    Ok(())
+/// Brings up only the loopback interface inside the container's netns.
+fn configure_loopback_only(pid: &str) -> Result<()> {
+    crate::utils::run_command(
+        "nsenter",
+        &["-t", pid, "-n", "ip", "link", "set", "lo", "up"],
+    )
+    .context("Failed to bring up loopback interface in container")
 }
 
 /// Configures the loopback and veth interface inside the container's netns.
@@ -1314,11 +1399,15 @@ pub fn teardown_container(spec: &TeardownSpec, quiet: bool) -> Result<()> {
         // the only way to remove one.
         remove_cgroup(&spec.cgroup_path);
 
-        crate::utils::try_command("ip", &["link", "delete", &spec.veth_host]);
+        if !spec.veth_host.is_empty() {
+            crate::utils::try_command("ip", &["link", "delete", &spec.veth_host]);
+        }
 
         for mapping in &spec.ports {
             unpublish_port(mapping, &spec.container_ip);
         }
+
+        net::remove_container_firewall(&spec.name, &spec.container_ip);
     }
 
     // OverlayFS upper/work/merged and any legacy temp directory. The helper is
@@ -1629,4 +1718,143 @@ fn allocate_ip(subnet: &Ipv4Net) -> Result<String> {
         }
     }
     bail!("No available IP addresses in subnet {}", subnet.cidr())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn base_args() -> RunArgs {
+        RunArgs {
+            image: "alpine".to_string(),
+            name: "test-box".to_string(),
+            ip: None,
+            network: "br0".to_string(),
+            network_policy: None,
+            network_allowlist: vec![],
+            subnet: crate::net::DEFAULT_SUBNET.to_string(),
+            memory: "512M".to_string(),
+            cpus: None,
+            pids_limit: None,
+            volumes: vec![],
+            ports: vec![],
+            env: vec![],
+            workdir: None,
+            interactive: false,
+            tty: false,
+            command: vec!["/bin/sh".to_string()],
+            pipe_fd: None,
+            status_fd: None,
+            rootless: false,
+            detach: false,
+            readonly: false,
+        }
+    }
+
+    #[test]
+    fn test_validate_run_args_resolves_network_policies() {
+        let open = validate_run_args(&base_args()).unwrap();
+        assert_eq!(open.network_policy, state::NetworkPolicy::Open);
+
+        let mut allow_args = base_args();
+        allow_args.network_allowlist = vec!["1.1.1.1".to_string(), "10.2.3.4/24".to_string()];
+        let allow = validate_run_args(&allow_args).unwrap();
+        assert_eq!(
+            allow.network_policy,
+            state::NetworkPolicy::Allowlist {
+                destinations: vec!["1.1.1.1".to_string(), "10.2.3.0/24".to_string()],
+            }
+        );
+
+        let mut empty_allow = base_args();
+        empty_allow.network_policy = Some("allowlist".to_string());
+        let deny_all = validate_run_args(&empty_allow).unwrap();
+        assert_eq!(
+            deny_all.network_policy,
+            state::NetworkPolicy::Allowlist {
+                destinations: vec![],
+            }
+        );
+
+        let mut none_net = base_args();
+        none_net.network = "none".to_string();
+        assert_eq!(
+            validate_run_args(&none_net).unwrap().network_policy,
+            state::NetworkPolicy::None
+        );
+
+        let mut none_policy = base_args();
+        none_policy.network_policy = Some("none".to_string());
+        assert_eq!(
+            validate_run_args(&none_policy).unwrap().network_policy,
+            state::NetworkPolicy::None
+        );
+    }
+
+    #[test]
+    fn test_validate_run_args_rejects_contradictory_or_invalid_network_policies() {
+        let mut bad_dest = base_args();
+        bad_dest.network_allowlist = vec!["-j ACCEPT".to_string()];
+        assert!(validate_run_args(&bad_dest).is_err());
+
+        let mut bad_policy = base_args();
+        bad_policy.network_policy = Some("bogus".to_string());
+        assert!(validate_run_args(&bad_policy).is_err());
+
+        let mut none_with_allow = base_args();
+        none_with_allow.network_policy = Some("none".to_string());
+        none_with_allow.network_allowlist = vec!["1.1.1.1".to_string()];
+        assert!(validate_run_args(&none_with_allow).is_err());
+
+        let mut open_with_allow = base_args();
+        open_with_allow.network_policy = Some("open".to_string());
+        open_with_allow.network_allowlist = vec!["1.1.1.1".to_string()];
+        assert!(validate_run_args(&open_with_allow).is_err());
+
+        let mut none_with_port = base_args();
+        none_with_port.network = "none".to_string();
+        none_with_port.ports = vec!["8080:80".to_string()];
+        assert!(validate_run_args(&none_with_port).is_err());
+
+        let mut none_with_ip = base_args();
+        none_with_ip.network_policy = Some("none".to_string());
+        none_with_ip.ip = Some("10.0.0.5".to_string());
+        assert!(validate_run_args(&none_with_ip).is_err());
+
+        let mut rootless_allow = base_args();
+        rootless_allow.rootless = true;
+        rootless_allow.network_allowlist = vec!["1.1.1.1".to_string()];
+        assert!(validate_run_args(&rootless_allow).is_err());
+    }
+
+    #[test]
+    fn test_config_to_run_args_preserves_empty_allowlist_policy() {
+        let cfg = state::ContainerConfig {
+            name: "sbx".to_string(),
+            image: "alpine".to_string(),
+            command: vec!["/bin/sh".to_string()],
+            env: vec![],
+            workdir: None,
+            memory: "512M".to_string(),
+            cpus: None,
+            pids_limit: None,
+            rootless: false,
+            readonly: false,
+            network: state::NetworkPolicy::Allowlist {
+                destinations: vec![],
+            },
+            ip: None,
+            ports: vec![],
+            volumes: vec![],
+            created_at: 0,
+        };
+        let args = config_to_run_args(&cfg);
+        let parsed = validate_run_args(&args).unwrap();
+        assert_eq!(
+            parsed.network_policy,
+            state::NetworkPolicy::Allowlist {
+                destinations: vec![],
+            }
+        );
+    }
 }
