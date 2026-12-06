@@ -74,10 +74,14 @@ jobs:
           echo "::warning::cgroup v2 is not mounted; container limits will be skipped"
         fi
 
+    - name: Build Nucleus and integration tests
+      run: |
+        cargo build --locked --bin Nucleus
+        cargo test --locked -p Nucleus --test integration_tests --no-run
+
     - name: Pull a test image
-      # `sudo` resets PATH, so cargo (installed under the runner user's home)
-      # would not be found without passing the current PATH through.
-      run: sudo -E env "PATH=$PATH" cargo run --locked --bin Nucleus -- pull alpine
+      run: sudo ./target/debug/Nucleus pull alpine
 
     - name: Run integration tests as root
-      run: sudo -E env "PATH=$PATH" cargo test --locked --test integration_tests -- --nocapture
+      # Avoid `sudo -E`, which is unsupported under sudo-rs on newer Ubuntu runners.
+      run: sudo env "PATH=$PATH" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" "RUSTFLAGS=${RUSTFLAGS:-}" cargo test --locked -p Nucleus --test integration_tests -- --nocapture

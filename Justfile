@@ -40,7 +40,7 @@ test-unit:
 
 # Run the integration tests with the privileges they need
 test-integration:
-    sudo -E cargo test --locked --test integration_tests -- --include-ignored --nocapture
+    sudo env "PATH=$PATH" "CARGO_HOME=${CARGO_HOME:-$HOME/.cargo}" "RUSTUP_HOME=${RUSTUP_HOME:-$HOME/.rustup}" cargo test --locked -p Nucleus --test integration_tests -- --include-ignored --nocapture
 
 # Everything CI runs
 ci: check test
