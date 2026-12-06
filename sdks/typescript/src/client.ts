@@ -11,6 +11,7 @@ import {
   SandboxSpec,
   SnapshotResponse,
   StreamExecRequest,
+  UpdateNetworkPolicyRequest,
 } from "./models";
 import {
   NucleusAPIError,
@@ -129,6 +130,16 @@ export class NucleusClient {
   /** Destroy a sandbox and reclaim all resources. */
   async destroySandbox(sandboxId: string): Promise<void> {
     await this.request<void>("DELETE", `/sandboxes/${sandboxId}`);
+  }
+
+  /** Update a sandbox's network policy. */
+  async updateNetworkPolicy(
+    sandboxId: string,
+    policy: UpdateNetworkPolicyRequest
+  ): Promise<Sandbox> {
+    return this.request<Sandbox>("PUT", `/sandboxes/${sandboxId}/network`, {
+      body: policy,
+    });
   }
 
   /** Execute a command in a sandbox and wait for completion. */

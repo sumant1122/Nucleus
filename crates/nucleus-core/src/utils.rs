@@ -112,6 +112,9 @@ impl MemoryLimit {
             .trim()
             .parse()
             .with_context(|| format!("Failed to parse numeric memory value from '{mem}'"))?;
+        if val == 0 {
+            bail!("memory limit '{mem}' must be greater than zero");
+        }
 
         // Reject overflow before it silently wraps.
         val.checked_mul(unit)

@@ -56,6 +56,9 @@ pub struct ContainerState {
     /// Active network policy for the container.
     #[serde(default)]
     pub network_policy: Option<NetworkPolicy>,
+    /// Additional network isolation options (denylist, private-network block, isolation).
+    #[serde(default)]
+    pub network_options: NetworkOptions,
 }
 
 impl ContainerState {
@@ -92,6 +95,17 @@ impl ContainerState {
     }
 }
 
+/// Additional network isolation options applied alongside [`NetworkPolicy`].
+#[derive(Serialize, Deserialize, Debug, Clone, Default, PartialEq, Eq)]
+pub struct NetworkOptions {
+    #[serde(default)]
+    pub denylist: Vec<String>,
+    #[serde(default)]
+    pub block_private_networks: bool,
+    #[serde(default)]
+    pub isolate_containers: bool,
+}
+
 /// Network access policy for a sandbox.
 #[derive(Serialize, Deserialize, Debug, Clone, PartialEq, Eq)]
 pub enum NetworkPolicy {
@@ -119,6 +133,8 @@ pub struct ContainerConfig {
     pub rootless: bool,
     pub readonly: bool,
     pub network: NetworkPolicy,
+    #[serde(default)]
+    pub network_options: NetworkOptions,
     pub ip: Option<String>,
     pub ports: Vec<crate::net::PortMapping>,
     pub volumes: Vec<String>,
@@ -365,6 +381,7 @@ mod tests {
             cgroup_path: cgroup_dir_for("web"),
             started_at: 1_700_000_000,
             network_policy: Some(NetworkPolicy::Open),
+            network_options: NetworkOptions::default(),
         }
     }
 

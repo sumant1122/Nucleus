@@ -41,6 +41,12 @@ pub struct SandboxSpec {
     #[serde(default)]
     pub network_allowlist: Vec<String>,
     #[serde(default)]
+    pub network_denylist: Vec<String>,
+    #[serde(default)]
+    pub block_private_networks: bool,
+    #[serde(default)]
+    pub isolate_containers: bool,
+    #[serde(default)]
     pub ttl_seconds: Option<u64>,
     #[serde(default)]
     pub idle_timeout_seconds: Option<u64>,
@@ -86,6 +92,12 @@ pub struct Sandbox {
     pub network: NetworkPolicy,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub network_allowlist: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub network_denylist: Vec<String>,
+    #[serde(default)]
+    pub block_private_networks: bool,
+    #[serde(default)]
+    pub isolate_containers: bool,
     pub created_at: DateTime<Utc>,
     pub started_at: Option<DateTime<Utc>>,
     pub stopped_at: Option<DateTime<Utc>>,
@@ -93,6 +105,20 @@ pub struct Sandbox {
     pub ttl_seconds: Option<u64>,
     pub idle_timeout_seconds: Option<u64>,
     pub labels: std::collections::HashMap<String, String>,
+}
+
+/// Request to update a sandbox's network policy.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpdateNetworkPolicyRequest {
+    pub network: NetworkPolicy,
+    #[serde(default)]
+    pub network_allowlist: Vec<String>,
+    #[serde(default)]
+    pub network_denylist: Vec<String>,
+    #[serde(default)]
+    pub block_private_networks: bool,
+    #[serde(default)]
+    pub isolate_containers: bool,
 }
 
 /// Request to execute a command inside a sandbox.
@@ -274,6 +300,9 @@ mod tests {
             readonly: false,
             network: NetworkPolicy::None,
             network_allowlist: vec![],
+            network_denylist: vec![],
+            block_private_networks: false,
+            isolate_containers: false,
             ttl_seconds: Some(3600),
             idle_timeout_seconds: Some(300),
             labels: std::collections::HashMap::new(),

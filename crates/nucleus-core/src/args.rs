@@ -30,6 +30,9 @@ pub enum Commands {
         /// JSON-encoded teardown spec, captured when the container started
         #[arg(long)]
         spec: String,
+        /// Optional pre-bound UDP socket fd for the DNS filtering proxy
+        #[arg(long)]
+        dns_fd: Option<i32>,
     },
     /// Execute a command in a running container
     Exec {
@@ -140,9 +143,25 @@ pub struct RunArgs {
     #[arg(long)]
     pub network_policy: Option<String>,
 
-    /// Allowed outbound destinations (IPv4 address or CIDR) when network policy is allowlist
+    /// Allowed outbound destinations (IPv4/CIDR or domain, optional :port[-end][/proto])
     #[arg(long)]
     pub network_allowlist: Vec<String>,
+
+    /// Denied outbound destinations (IPv4/CIDR or domain, optional :port[-end][/proto])
+    #[arg(long)]
+    pub network_denylist: Vec<String>,
+
+    /// Block outbound access to RFC1918 private networks and CGNAT (100.64.0.0/10)
+    #[arg(long)]
+    pub block_private_networks: bool,
+
+    /// Block container-to-container lateral traffic on the bridge
+    #[arg(long)]
+    pub isolate_containers: bool,
+
+    /// Internal flag overriding container /etc/resolv.conf nameserver
+    #[arg(long, hide = true)]
+    pub dns_server: Option<String>,
 
     /// Subnet used when creating the bridge (CIDR, e.g. 10.0.0.1/24).
     /// Ignored if the bridge already exists.

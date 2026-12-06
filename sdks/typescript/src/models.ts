@@ -12,6 +12,9 @@ export interface SandboxSpec {
   readonly?: boolean;
   network?: "none" | "allowlist" | "open";
   network_allowlist?: string[];
+  network_denylist?: string[];
+  block_private_networks?: boolean;
+  isolate_containers?: boolean;
   ttl_seconds?: number;
   idle_timeout_seconds?: number;
   labels?: Record<string, string>;
@@ -27,6 +30,10 @@ export interface Sandbox {
   cpus?: number;
   pids_limit?: number;
   network?: string;
+  network_allowlist?: string[];
+  network_denylist?: string[];
+  block_private_networks?: boolean;
+  isolate_containers?: boolean;
   created_at?: string;
   started_at?: string;
   stopped_at?: string;
@@ -34,6 +41,14 @@ export interface Sandbox {
   ttl_seconds?: number;
   idle_timeout_seconds?: number;
   labels?: Record<string, string>;
+}
+
+export interface UpdateNetworkPolicyRequest {
+  network: "none" | "allowlist" | "open";
+  network_allowlist?: string[];
+  network_denylist?: string[];
+  block_private_networks?: boolean;
+  isolate_containers?: boolean;
 }
 
 export interface ExecRequest {

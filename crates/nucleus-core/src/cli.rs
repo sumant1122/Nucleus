@@ -23,8 +23,13 @@ pub fn run() -> Result<()> {
             // Never returns on success; execs the container process.
             return crate::container::run_container_child(run_args);
         }
-        Some(Commands::InternalReaper { name, pid, spec }) => {
-            return crate::orchestrator::run_reaper(&name, pid, &spec);
+        Some(Commands::InternalReaper {
+            name,
+            pid,
+            spec,
+            dns_fd,
+        }) => {
+            return crate::orchestrator::run_reaper(&name, pid, &spec, dns_fd);
         }
         Some(Commands::Run(run_args)) => {
             // Validate every flag before reporting a privilege problem, so a

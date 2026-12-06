@@ -22,6 +22,9 @@ class SandboxSpec:
     readonly: bool = False
     network: str = "none"  # "none", "allowlist", "open"
     network_allowlist: list[str] | None = None
+    network_denylist: list[str] | None = None
+    block_private_networks: bool = False
+    isolate_containers: bool = False
     ttl_seconds: int | None = None
     idle_timeout_seconds: int | None = None
     labels: dict[str, str] | None = None
@@ -45,6 +48,12 @@ class SandboxSpec:
         data["network"] = self.network
         if self.network_allowlist is not None:
             data["network_allowlist"] = self.network_allowlist
+        if self.network_denylist is not None:
+            data["network_denylist"] = self.network_denylist
+        if self.block_private_networks:
+            data["block_private_networks"] = True
+        if self.isolate_containers:
+            data["isolate_containers"] = True
         if self.ttl_seconds is not None:
             data["ttl_seconds"] = self.ttl_seconds
         if self.idle_timeout_seconds is not None:
@@ -67,6 +76,10 @@ class Sandbox:
     cpus: float | None = None
     pids_limit: int | None = None
     network: str = "none"
+    network_allowlist: list[str] | None = None
+    network_denylist: list[str] | None = None
+    block_private_networks: bool = False
+    isolate_containers: bool = False
     created_at: datetime | None = None
     started_at: datetime | None = None
     stopped_at: datetime | None = None
@@ -94,6 +107,10 @@ class Sandbox:
             cpus=data.get("cpus"),
             pids_limit=data.get("pids_limit"),
             network=data.get("network", "none"),
+            network_allowlist=data.get("network_allowlist"),
+            network_denylist=data.get("network_denylist"),
+            block_private_networks=data.get("block_private_networks", False),
+            isolate_containers=data.get("isolate_containers", False),
             created_at=_parse_dt(data.get("created_at")),
             started_at=_parse_dt(data.get("started_at")),
             stopped_at=_parse_dt(data.get("stopped_at")),

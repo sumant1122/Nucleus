@@ -9,17 +9,17 @@ use axum::{
     extract::{Path, Query, State},
     http::StatusCode,
     response::{Json, Sse},
-    routing::{get, post},
+    routing::{get, post, put},
 };
 
 use nucleus_api::{
     ExecRequest, ExecResult, ListSandboxesResponse, NetworkPolicy, Sandbox, SandboxEvent,
-    SandboxSpec, SandboxStatus, StreamExecRequest, new_sandbox_id,
+    SandboxSpec, SandboxStatus, StreamExecRequest, UpdateNetworkPolicyRequest, new_sandbox_id,
 };
 use nucleus_core::{
-    ContainerConfig, ContainerState, NetworkPolicy as CoreNetworkPolicy, create_container,
-    destroy_container, get_container_config, get_container_state, list_configs, start_container,
-    stop_container,
+    ContainerConfig, ContainerState, NetworkOptions, NetworkPolicy as CoreNetworkPolicy,
+    create_container, destroy_container, get_container_config, get_container_state, list_configs,
+    start_container, stop_container, update_network_policy,
 };
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -92,6 +92,11 @@ fn spec_to_config(spec: &SandboxSpec) -> ContainerConfig {
             },
             nucleus_api::NetworkPolicy::Open => CoreNetworkPolicy::Open,
         },
+        network_options: NetworkOptions {
+            denylist: spec.network_denylist.clone(),
+            block_private_networks: spec.block_private_networks,
+            isolate_containers: spec.isolate_containers,
+        },
         ip: None,
         ports: vec![],
         volumes: vec![],
@@ -117,6 +122,9 @@ fn config_to_stopped_sandbox(config: &ContainerConfig) -> Sandbox {
         pids_limit: config.pids_limit,
         network,
         network_allowlist,
+        network_denylist: config.network_options.denylist.clone(),
+        block_private_networks: config.network_options.block_private_networks,
+        isolate_containers: config.network_options.isolate_containers,
         created_at: chrono::DateTime::from_timestamp(config.created_at as i64, 0)
             .unwrap_or_else(chrono::Utc::now),
         started_at: None,
@@ -166,6 +174,15 @@ fn state_to_sandbox(state: &ContainerState, config: Option<&ContainerConfig>) ->
         pids_limit: config.and_then(|c| c.pids_limit),
         network,
         network_allowlist,
+        network_denylist: config
+            .map(|c| c.network_options.denylist.clone())
+            .unwrap_or_default(),
+        block_private_networks: config
+            .map(|c| c.network_options.block_private_networks)
+            .unwrap_or(false),
+        isolate_containers: config
+            .map(|c| c.network_options.isolate_containers)
+            .unwrap_or(false),
         created_at,
         started_at: if state.started_at == 0 {
             None
@@ -224,6 +241,9 @@ async fn create_sandbox(
         pids_limit: config.pids_limit,
         network,
         network_allowlist,
+        network_denylist: config.network_options.denylist.clone(),
+        block_private_networks: config.network_options.block_private_networks,
+        isolate_containers: config.network_options.isolate_containers,
         created_at: chrono::DateTime::from_timestamp(config.created_at as i64, 0)
             .unwrap_or_else(chrono::Utc::now),
         started_at: None,
@@ -299,7 +319,75 @@ async fn start_sandbox(
         )
         .await;
 
+    spawn_denied_event_tailer(id.clone(), state.clone());
+
     let sandbox = state_to_sandbox(&ns_state, Some(&config));
+    Ok(Json(sandbox))
+}
+
+/// Tails `denied_events.jsonl` for a running sandbox and emits `NetworkDenied` events.
+fn spawn_denied_event_tailer(sandbox_id: String, state: AppState) {
+    tokio::spawn(async move {
+        let log_path = nucleus_core::dns::denied_events_path(
+            &nucleus_core::get_nucleus_runtime_dir(),
+            &sandbox_id,
+        );
+        let mut offset = 0usize;
+        loop {
+            tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            if let Ok(content) = std::fs::read_to_string(&log_path)
+                && content.len() > offset
+            {
+                let delta = &content[offset..];
+                for line in delta.lines() {
+                    if let Ok(val) = serde_json::from_str::<serde_json::Value>(line)
+                        && let Some(dest) = val.get("destination").and_then(|v| v.as_str())
+                    {
+                        state
+                            .emit_event(
+                                &sandbox_id,
+                                SandboxEvent::NetworkDenied {
+                                    sandbox_id: sandbox_id.clone(),
+                                    destination: dest.to_string(),
+                                },
+                            )
+                            .await;
+                    }
+                }
+                offset = content.len();
+            }
+            if get_container_state(&sandbox_id).ok().flatten().is_none() {
+                break;
+            }
+        }
+    });
+}
+
+/// PUT /sandboxes/:id/network — update network policy for a sandbox.
+async fn update_sandbox_network(
+    Path(id): Path<String>,
+    State(_state): State<AppState>,
+    Json(req): Json<UpdateNetworkPolicyRequest>,
+) -> Result<Json<Sandbox>, StatusCode> {
+    if !req.network_allowlist.is_empty() && req.network != NetworkPolicy::Allowlist {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+
+    let existing = get_container_config(&id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let _ = existing;
+
+    let updated = update_network_policy(&id, &req).map_err(|e| {
+        error!("failed to update network policy for {id}: {e:#}");
+        StatusCode::BAD_REQUEST
+    })?;
+
+    let state = get_container_state(&id).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let sandbox = match state {
+        Some(s) => state_to_sandbox(&s, Some(&updated)),
+        None => config_to_stopped_sandbox(&updated),
+    };
     Ok(Json(sandbox))
 }
 
@@ -569,6 +657,7 @@ async fn main() -> anyhow::Result<()> {
         .route("/sandboxes/:id", get(get_sandbox).delete(destroy_sandbox))
         .route("/sandboxes/:id/start", post(start_sandbox))
         .route("/sandboxes/:id/stop", post(stop_sandbox))
+        .route("/sandboxes/:id/network", put(update_sandbox_network))
         .route("/sandboxes/:id/exec", post(exec_in_sandbox))
         .route("/sandboxes/:id/exec/stream", post(exec_stream_sandbox))
         .route("/sandboxes/:id/files", get(get_file).put(put_file))
@@ -625,6 +714,11 @@ mod tests {
             network: CoreNetworkPolicy::Allowlist {
                 destinations: vec!["1.1.1.1".to_string()],
             },
+            network_options: NetworkOptions {
+                denylist: vec!["10.0.0.0/8".to_string()],
+                block_private_networks: true,
+                isolate_containers: true,
+            },
             ip: None,
             ports: vec![],
             volumes: vec![],
@@ -633,5 +727,8 @@ mod tests {
         let sandbox = config_to_stopped_sandbox(&config);
         assert_eq!(sandbox.network, NetworkPolicy::Allowlist);
         assert_eq!(sandbox.network_allowlist, vec!["1.1.1.1".to_string()]);
+        assert_eq!(sandbox.network_denylist, vec!["10.0.0.0/8".to_string()]);
+        assert!(sandbox.block_private_networks);
+        assert!(sandbox.isolate_containers);
     }
 }

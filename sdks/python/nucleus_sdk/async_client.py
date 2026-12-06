@@ -130,6 +130,29 @@ class AsyncNucleusClient:
         """Destroy a sandbox and reclaim all resources."""
         await self._request("DELETE", f"/sandboxes/{sandbox_id}")
 
+    async def update_network_policy(
+        self,
+        sandbox_id: str,
+        network: str,
+        *,
+        network_allowlist: list[str] | None = None,
+        network_denylist: list[str] | None = None,
+        block_private_networks: bool = False,
+        isolate_containers: bool = False,
+    ) -> Sandbox:
+        """Update a sandbox's network policy."""
+        body: dict[str, Any] = {
+            "network": network,
+            "network_allowlist": network_allowlist or [],
+            "network_denylist": network_denylist or [],
+            "block_private_networks": block_private_networks,
+            "isolate_containers": isolate_containers,
+        }
+        data = await self._request(
+            "PUT", f"/sandboxes/{sandbox_id}/network", json=body
+        )
+        return Sandbox.from_dict(data)
+
     # ------------------------------------------------------------------
     # Exec
     # ------------------------------------------------------------------

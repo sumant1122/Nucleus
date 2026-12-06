@@ -261,8 +261,8 @@ proptest! {
             prop_assert!(!normalized.contains('\0'), "NUL in {normalized:?}");
 
             let rule = parse_allowlist_rule(&normalized).expect("normalized rule must re-parse");
-            if let Some(port) = rule.port {
-                prop_assert!(port >= 1);
+            if let Some((start, end)) = rule.port_range {
+                prop_assert!(start >= 1 && start <= end);
                 let proto = rule.protocol.as_deref().unwrap_or("");
                 prop_assert!(proto == "tcp" || proto == "udp", "bad protocol: {proto:?}");
             }

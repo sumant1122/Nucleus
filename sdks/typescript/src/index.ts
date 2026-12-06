@@ -20,6 +20,7 @@ export type {
   ListFilesResponse,
   SnapshotResponse,
   ListSandboxesResponse,
+  UpdateNetworkPolicyRequest,
 } from "./models";
 
 export const version = "0.1.0";

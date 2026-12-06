@@ -552,7 +552,8 @@ fn setup_container_env(
     )
     .ok();
 
-    // DNS configuration: omit external resolvers when networking is disabled.
+    // DNS configuration: use the host DNS policy proxy if provided, omit
+    // external resolvers when networking is disabled, or inherit host resolvers.
     let network_disabled = args.rootless
         || args.network.trim().is_empty()
         || args.network.eq_ignore_ascii_case("none")
@@ -562,7 +563,9 @@ fn setup_container_env(
             .is_some_and(|p| p.trim().eq_ignore_ascii_case("none"));
     let resolv_conf = "/etc/resolv.conf";
     let _ = fs::remove_file(resolv_conf);
-    let resolv_contents = if network_disabled {
+    let resolv_contents = if let Some(dns) = &args.dns_server {
+        format!("nameserver {dns}\n")
+    } else if network_disabled {
         "# network disabled\n".to_string()
     } else {
         host_resolv_conf()

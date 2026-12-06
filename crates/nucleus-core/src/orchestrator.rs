@@ -90,6 +90,7 @@ pub struct ParsedRun {
     pub pids_limit: Option<u32>,
     pub subnet: Ipv4Net,
     pub network_policy: state::NetworkPolicy,
+    pub network_options: state::NetworkOptions,
 }
 
 /// Resolves and validates the effective network policy from CLI/config flags.
@@ -229,6 +230,13 @@ pub fn validate_run_args(args: &RunArgs) -> Result<ParsedRun> {
         .collect::<Result<Vec<_>>>()
         .context("Invalid network allowlist destination")?;
 
+    let denylist: Vec<String> = args
+        .network_denylist
+        .iter()
+        .map(|d| net::parse_allowlist_destination(d))
+        .collect::<Result<Vec<_>>>()
+        .context("Invalid network denylist destination")?;
+
     let network_policy = resolve_network_policy(args, &allowlist)?;
 
     if !ports.is_empty() && !args.rootless && matches!(network_policy, state::NetworkPolicy::None) {
@@ -236,6 +244,13 @@ pub fn validate_run_args(args: &RunArgs) -> Result<ParsedRun> {
     }
     if args.ip.is_some() && !args.rootless && matches!(network_policy, state::NetworkPolicy::None) {
         bail!("--ip cannot be used when network policy is 'none'");
+    }
+    if (args.rootless || matches!(network_policy, state::NetworkPolicy::None))
+        && (!denylist.is_empty() || args.block_private_networks || args.isolate_containers)
+    {
+        bail!(
+            "Network denylist, --block-private-networks, and --isolate-containers require an active bridge network"
+        );
     }
 
     Ok(ParsedRun {
@@ -246,6 +261,11 @@ pub fn validate_run_args(args: &RunArgs) -> Result<ParsedRun> {
         pids_limit: args.pids_limit,
         subnet,
         network_policy,
+        network_options: state::NetworkOptions {
+            denylist,
+            block_private_networks: args.block_private_networks,
+            isolate_containers: args.isolate_containers,
+        },
     })
 }
 
@@ -259,6 +279,7 @@ pub fn run_parent_orchestrator(args: RunArgs, parsed: ParsedRun) -> Result<()> {
         pids_limit,
         subnet: requested_subnet,
         network_policy,
+        network_options,
     } = parsed;
 
     if state::get_container_state(&args.name)?.is_some() {
@@ -347,6 +368,27 @@ pub fn run_parent_orchestrator(args: RunArgs, parsed: ParsedRun) -> Result<()> {
     };
     let mut guard = CleanupGuard::new(spec.clone());
 
+    let allow_rules_slice: &[String] = match &network_policy {
+        state::NetworkPolicy::Allowlist { destinations } => destinations.as_slice(),
+        _ => &[],
+    };
+    let needs_dns_proxy = has_bridge_network
+        && crate::dns::has_domain_rules(allow_rules_slice, &network_options.denylist);
+    let runtime_dir = get_nucleus_runtime_dir();
+    let dns_policy_file = crate::dns::dns_policy_path(&runtime_dir, &args.name);
+    let denied_log_file = crate::dns::denied_events_path(&runtime_dir, &args.name);
+    let dns_policy = crate::dns::build_dns_policy(
+        matches!(network_policy, state::NetworkPolicy::Allowlist { .. }),
+        allow_rules_slice,
+        &network_options.denylist,
+    );
+    let dns_proxy_binding = if needs_dns_proxy {
+        crate::dns::save_dns_policy(&dns_policy_file, &dns_policy)?;
+        Some(crate::dns::bind_proxy_socket(&subnet.gateway_str())?)
+    } else {
+        None
+    };
+
     // 4. Spawn Child
     let mut child_cmd = Command::new("/proc/self/exe");
     child_cmd
@@ -372,6 +414,9 @@ pub fn run_parent_orchestrator(args: RunArgs, parsed: ParsedRun) -> Result<()> {
 
     if let Some(policy) = &args.network_policy {
         child_cmd.arg("--network-policy").arg(policy);
+    }
+    if dns_proxy_binding.is_some() {
+        child_cmd.arg("--dns-server").arg(subnet.gateway_str());
     }
 
     if args.rootless {
@@ -473,10 +518,23 @@ pub fn run_parent_orchestrator(args: RunArgs, parsed: ParsedRun) -> Result<()> {
                 .with_context(|| format!("Failed to publish port mapping '{mapping}'"))?;
         }
 
-        // Apply network allowlist via a per-container chain inserted before the
-        // bridge-wide ACCEPT rule so allow/deny takes precedence.
-        if let state::NetworkPolicy::Allowlist { destinations } = &network_policy {
-            net::apply_container_allowlist(&args.name, &container_ip, destinations)?;
+        let fw_policy = net::ContainerFirewallPolicy {
+            is_allowlist: matches!(network_policy, state::NetworkPolicy::Allowlist { .. }),
+            allow_rules: allow_rules_slice,
+            deny_rules: &network_options.denylist,
+            block_private_networks: network_options.block_private_networks,
+            isolate_containers: network_options.isolate_containers,
+            bridge: &args.network,
+        };
+        net::apply_container_policy(&args.name, &container_ip, &fw_policy)?;
+
+        if let Some((_, dns_port)) = &dns_proxy_binding {
+            net::ensure_container_dns_redirect(
+                &args.network,
+                &container_ip,
+                &subnet.gateway_str(),
+                *dns_port,
+            )?;
         }
     }
 
@@ -559,12 +617,26 @@ pub fn run_parent_orchestrator(args: RunArgs, parsed: ParsedRun) -> Result<()> {
         cgroup_path: cgroup_path.clone(),
         started_at,
         network_policy: Some(network_policy),
+        network_options,
     })?;
 
     if args.detach {
         // Hand ownership to a reaper so resources are reclaimed when the
         // container exits, even though this process is about to return.
-        spawn_reaper(&args.name, pid, &spec)?;
+        let dns_fd = dns_proxy_binding.map(|(sock, _)| {
+            use std::os::unix::io::IntoRawFd;
+            let raw = sock.into_raw_fd();
+            // Clear FD_CLOEXEC so `internal-reaper` inherits the bound UDP socket.
+            unsafe {
+                libc::fcntl(raw, libc::F_SETFD, 0);
+            }
+            raw
+        });
+        let res = spawn_reaper(&args.name, pid, &spec, dns_fd);
+        if let Some(fd) = dns_fd {
+            let _ = nix::unistd::close(fd);
+        }
+        res?;
         guard.disarm();
 
         println!(
@@ -580,6 +652,18 @@ pub fn run_parent_orchestrator(args: RunArgs, parsed: ParsedRun) -> Result<()> {
         return Ok(());
     }
 
+    let dns_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let dns_handle = dns_proxy_binding.map(|(sock, _)| {
+        let name = args.name.clone();
+        let stop = dns_stop.clone();
+        let p_path = dns_policy_file.clone();
+        let d_path = denied_log_file.clone();
+        let pol = dns_policy.clone();
+        std::thread::spawn(move || {
+            crate::dns::run_dns_proxy_loop(name, sock, pol, p_path, d_path, stop);
+        })
+    });
+
     // Foreground: forward termination signals to the container.
     let init_pid = state::get_container_state(&args.name)
         .ok()
@@ -588,6 +672,10 @@ pub fn run_parent_orchestrator(args: RunArgs, parsed: ParsedRun) -> Result<()> {
     forward_signals(pid, init_pid);
 
     let status = child.wait().context("Container process failed")?;
+    dns_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    if let Some(handle) = dns_handle {
+        let _ = handle.join();
+    }
     guard.disarm();
     teardown_container(&spec, true)?;
 
@@ -634,7 +722,97 @@ fn config_to_run_args(config: &state::ContainerConfig) -> crate::args::RunArgs {
         detach: true,
         readonly: config.readonly,
         network_allowlist,
+        network_denylist: config.network_options.denylist.clone(),
+        block_private_networks: config.network_options.block_private_networks,
+        isolate_containers: config.network_options.isolate_containers,
+        dns_server: None,
     }
+}
+
+/// Updates a sandbox's network policy, persisting the new config and updating
+/// live firewall / DNS proxy rules if the sandbox is currently running.
+pub fn update_network_policy(
+    name: &str,
+    req: &nucleus_api::UpdateNetworkPolicyRequest,
+) -> Result<state::ContainerConfig> {
+    validate_container_name(name)?;
+    let mut config = state::get_container_config(name)?
+        .ok_or_else(|| anyhow::anyhow!("container '{}' not found", name))?;
+
+    if !req.network_allowlist.is_empty() && req.network != nucleus_api::NetworkPolicy::Allowlist {
+        bail!("network_allowlist requires network policy 'allowlist'");
+    }
+
+    config.network = match req.network {
+        nucleus_api::NetworkPolicy::None => state::NetworkPolicy::None,
+        nucleus_api::NetworkPolicy::Allowlist => state::NetworkPolicy::Allowlist {
+            destinations: req.network_allowlist.clone(),
+        },
+        nucleus_api::NetworkPolicy::Open => state::NetworkPolicy::Open,
+    };
+    config.network_options = state::NetworkOptions {
+        denylist: req.network_denylist.clone(),
+        block_private_networks: req.block_private_networks,
+        isolate_containers: req.isolate_containers,
+    };
+
+    let run_args = config_to_run_args(&config);
+    let parsed = validate_run_args(&run_args)?;
+
+    // Store normalized rules in the persisted config.
+    config.network = parsed.network_policy.clone();
+    config.network_options = parsed.network_options.clone();
+
+    if let Some(mut running_state) = state::get_container_state(name)? {
+        let was_none = running_state.network.is_empty() || running_state.network == "none";
+        let now_none = matches!(config.network, state::NetworkPolicy::None);
+        if was_none != now_none {
+            bail!(
+                "cannot switch between network 'none' and bridge networking on running sandbox '{name}'; stop and start it instead"
+            );
+        }
+
+        if !now_none && !running_state.rootless {
+            let allow_slice: &[String] = match &config.network {
+                state::NetworkPolicy::Allowlist { destinations } => destinations.as_slice(),
+                _ => &[],
+            };
+            let runtime_dir = get_nucleus_runtime_dir();
+            let dns_path = crate::dns::dns_policy_path(&runtime_dir, name);
+            let needs_dns =
+                crate::dns::has_domain_rules(allow_slice, &config.network_options.denylist);
+            if needs_dns && !dns_path.exists() {
+                bail!(
+                    "cannot add domain-based rules to running sandbox '{name}' that started without DNS policy proxy; restart it instead"
+                );
+            }
+            if dns_path.exists() {
+                let dns_pol = crate::dns::build_dns_policy(
+                    matches!(config.network, state::NetworkPolicy::Allowlist { .. }),
+                    allow_slice,
+                    &config.network_options.denylist,
+                );
+                crate::dns::save_dns_policy(&dns_path, &dns_pol)?;
+            }
+
+            let fw_policy = net::ContainerFirewallPolicy {
+                is_allowlist: matches!(config.network, state::NetworkPolicy::Allowlist { .. }),
+                allow_rules: allow_slice,
+                deny_rules: &config.network_options.denylist,
+                block_private_networks: config.network_options.block_private_networks,
+                isolate_containers: config.network_options.isolate_containers,
+                bridge: &running_state.network,
+            };
+            net::apply_container_policy(name, &running_state.ip, &fw_policy)?;
+        }
+
+        running_state.network_policy = Some(config.network.clone());
+        running_state.network_options = config.network_options.clone();
+        state::save_state(&running_state)?;
+    }
+
+    state::save_config(&config)?;
+    Ok(config)
 }
 
 /// Creates a persistent sandbox config without allocating any host resources.
@@ -1365,17 +1543,21 @@ fn forward_signals(supervisor_pid: i32, init_pid: Option<i32>) {
 /// from the state file: `nucleus list` prunes state for containers that have
 /// already exited, so a reaper that depended on it would silently skip cleanup
 /// and leak the container's runtime directory.
-fn spawn_reaper(name: &str, pid: i32, spec: &TeardownSpec) -> Result<()> {
+fn spawn_reaper(name: &str, pid: i32, spec: &TeardownSpec, dns_fd: Option<i32>) -> Result<()> {
     let spec_json = serde_json::to_string(spec).context("Failed to serialise the teardown spec")?;
 
-    let status = Command::new("/proc/self/exe")
-        .arg("internal-reaper")
+    let mut cmd = Command::new("/proc/self/exe");
+    cmd.arg("internal-reaper")
         .arg("--name")
         .arg(name)
         .arg("--pid")
         .arg(pid.to_string())
         .arg("--spec")
-        .arg(spec_json)
+        .arg(spec_json);
+    if let Some(fd) = dns_fd {
+        cmd.arg("--dns-fd").arg(fd.to_string());
+    }
+    let status = cmd
         // Detach from the caller's stdio so the reaper outlives this process.
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1389,7 +1571,26 @@ fn spawn_reaper(name: &str, pid: i32, spec: &TeardownSpec) -> Result<()> {
 }
 
 /// Reaps a detached container and reclaims its host resources.
-pub fn run_reaper(name: &str, pid: i32, spec_json: &str) -> Result<()> {
+pub fn run_reaper(name: &str, pid: i32, spec_json: &str, dns_fd: Option<i32>) -> Result<()> {
+    let dns_stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let dns_handle = dns_fd.map(|fd| {
+        use std::os::unix::io::FromRawFd;
+        // SAFETY: `fd` was inherited from the orchestrator exclusively for this reaper.
+        let socket = unsafe { std::net::UdpSocket::from_raw_fd(fd) };
+        let runtime_dir = get_nucleus_runtime_dir();
+        let policy_path = crate::dns::dns_policy_path(&runtime_dir, name);
+        let denied_path = crate::dns::denied_events_path(&runtime_dir, name);
+        let initial = fs::read_to_string(&policy_path)
+            .ok()
+            .and_then(|s| serde_json::from_str(&s).ok())
+            .unwrap_or_default();
+        let stop = dns_stop.clone();
+        let cname = name.to_string();
+        std::thread::spawn(move || {
+            crate::dns::run_dns_proxy_loop(cname, socket, initial, policy_path, denied_path, stop);
+        })
+    });
+
     let deadline = Instant::now() + Duration::from_secs(24 * 60 * 60);
 
     // Poll for the container supervisor to finish. `process_alive` is used
@@ -1400,6 +1601,11 @@ pub fn run_reaper(name: &str, pid: i32, spec_json: &str) -> Result<()> {
             break;
         }
         std::thread::sleep(Duration::from_millis(100));
+    }
+
+    dns_stop.store(true, std::sync::atomic::Ordering::Relaxed);
+    if let Some(handle) = dns_handle {
+        let _ = handle.join();
     }
 
     // Prefer the spec captured at spawn time. Fall back to state only if it
@@ -1768,6 +1974,10 @@ mod tests {
             network: "br0".to_string(),
             network_policy: None,
             network_allowlist: vec![],
+            network_denylist: vec![],
+            block_private_networks: false,
+            isolate_containers: false,
+            dns_server: None,
             subnet: crate::net::DEFAULT_SUBNET.to_string(),
             memory: "512M".to_string(),
             cpus: None,
@@ -1861,6 +2071,30 @@ mod tests {
         rootless_allow.rootless = true;
         rootless_allow.network_allowlist = vec!["1.1.1.1".to_string()];
         assert!(validate_run_args(&rootless_allow).is_err());
+
+        let mut none_with_deny = base_args();
+        none_with_deny.network = "none".to_string();
+        none_with_deny.network_denylist = vec!["10.0.0.0/8".to_string()];
+        assert!(validate_run_args(&none_with_deny).is_err());
+
+        let mut none_with_isolate = base_args();
+        none_with_isolate.network = "none".to_string();
+        none_with_isolate.isolate_containers = true;
+        assert!(validate_run_args(&none_with_isolate).is_err());
+
+        let mut open_with_options = base_args();
+        open_with_options.network_denylist =
+            vec!["evil.com".to_string(), "192.168.0.0/16".to_string()];
+        open_with_options.block_private_networks = true;
+        open_with_options.isolate_containers = true;
+        let parsed_open = validate_run_args(&open_with_options).unwrap();
+        assert_eq!(parsed_open.network_policy, state::NetworkPolicy::Open);
+        assert!(parsed_open.network_options.block_private_networks);
+        assert!(parsed_open.network_options.isolate_containers);
+        assert_eq!(
+            parsed_open.network_options.denylist,
+            vec!["evil.com", "192.168.0.0/16"]
+        );
     }
 
     #[test]
@@ -1879,6 +2113,7 @@ mod tests {
             network: state::NetworkPolicy::Allowlist {
                 destinations: vec![],
             },
+            network_options: state::NetworkOptions::default(),
             ip: None,
             ports: vec![],
             volumes: vec![],

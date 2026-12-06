@@ -14,6 +14,7 @@
 pub mod args;
 pub mod cli;
 pub mod container;
+pub mod dns;
 pub mod doctor;
 pub mod image;
 pub mod net;
@@ -33,15 +34,16 @@ pub use image::{
     supported_distros,
 };
 pub use net::{
-    DEFAULT_SUBNET, Ipv4Net, PortMapping, parse_port_mapping, publish_port, unpublish_port,
+    DEFAULT_SUBNET, Ipv4Net, NetworkRule, PortMapping, RuleTarget, parse_network_rule,
+    parse_port_mapping, publish_port, unpublish_port,
 };
 pub use orchestrator::{
     ParsedRun, TeardownSpec, create_container, destroy_container, exec_command,
     exec_command_stream, list_dir, read_file, reset_container, snapshot_container, start_container,
-    stop_container, validate_run_args, write_file,
+    stop_container, update_network_policy, validate_run_args, write_file,
 };
 pub use state::{
-    ContainerConfig, ContainerState, NetworkPolicy, cgroup_dir_for, get_config_dir,
+    ContainerConfig, ContainerState, NetworkOptions, NetworkPolicy, cgroup_dir_for, get_config_dir,
     get_container_config, get_container_state, get_state_dir, is_container_alive, list_configs,
     list_containers, prune_stale_state, remove_config, remove_state, save_config, save_state,
 };

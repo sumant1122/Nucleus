@@ -96,6 +96,13 @@ class NucleusMCPClient:
     async def destroy_sandbox(self, sandbox_id: str) -> None:
         await self._request("DELETE", f"/sandboxes/{sandbox_id}")
 
+    async def update_network_policy(
+        self, sandbox_id: str, policy: dict[str, Any]
+    ) -> dict[str, Any]:
+        return await self._request(
+            "PUT", f"/sandboxes/{sandbox_id}/network", json=policy
+        )
+
     # Exec
     async def exec_sandbox(
         self,
@@ -237,7 +244,22 @@ _TOOL_DEFS: dict[str, Tool] = {
                 "network_allowlist": {
                     "type": "array",
                     "items": {"type": "string"},
-                    "description": "Allowed outbound destinations",
+                    "description": "Allowed outbound destinations (IP/CIDR or domain, optional :port[-end][/proto])",
+                },
+                "network_denylist": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Denied outbound destinations (evaluated before allowlist)",
+                },
+                "block_private_networks": {
+                    "type": "boolean",
+                    "description": "Block RFC1918 private networks and CGNAT (100.64.0.0/10)",
+                    "default": False,
+                },
+                "isolate_containers": {
+                    "type": "boolean",
+                    "description": "Block container-to-container lateral traffic",
+                    "default": False,
                 },
                 "ttl_seconds": {
                     "type": "integer",
@@ -314,6 +336,45 @@ _TOOL_DEFS: dict[str, Tool] = {
                 }
             },
             "required": ["sandbox_id"],
+        },
+    ),
+    "sandbox_update_network_policy": Tool(
+        name="sandbox_update_network_policy",
+        description="Update network policy rules for a sandbox.",
+        inputSchema={
+            "type": "object",
+            "properties": {
+                "sandbox_id": {
+                    "type": "string",
+                    "description": "Sandbox ID",
+                },
+                "network": {
+                    "type": "string",
+                    "enum": ["none", "allowlist", "open"],
+                    "description": "Network policy mode",
+                },
+                "network_allowlist": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Allowed outbound destinations (IP/CIDR or domain, optional :port[-end][/proto])",
+                },
+                "network_denylist": {
+                    "type": "array",
+                    "items": {"type": "string"},
+                    "description": "Denied outbound destinations",
+                },
+                "block_private_networks": {
+                    "type": "boolean",
+                    "description": "Block RFC1918 private networks and CGNAT",
+                    "default": False,
+                },
+                "isolate_containers": {
+                    "type": "boolean",
+                    "description": "Block container-to-container lateral traffic",
+                    "default": False,
+                },
+            },
+            "required": ["sandbox_id", "network"],
         },
     ),
     "sandbox_exec": Tool(
@@ -480,6 +541,15 @@ async def _handle_call_tool(
         elif name == "sandbox_destroy":
             await client.destroy_sandbox(arguments["sandbox_id"])
             result = {"status": "destroyed"}
+        elif name == "sandbox_update_network_policy":
+            policy = {
+                k: v
+                for k, v in arguments.items()
+                if k != "sandbox_id"
+            }
+            result = await client.update_network_policy(
+                arguments["sandbox_id"], policy
+            )
         elif name == "sandbox_exec":
             result = await client.exec_sandbox(
                 arguments["sandbox_id"],
