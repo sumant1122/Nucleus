@@ -655,10 +655,10 @@ fn setup_container_env(
         .map(|s| CString::new(s.as_str()).context("Invalid argument"))
         .collect::<Result<Vec<_>>>()?;
 
-    execvp(&cmd, &c_args).context("Failed to execute inner command")?;
-
-    // execvp only returns on failure.
-    Ok(())
+    match execvp(&cmd, &c_args) {
+        Err(e) => Err(e).context("Failed to execute inner command"),
+        Ok(infallible) => match infallible {},
+    }
 }
 
 /// Mounts the standard container pseudo-filesystems.
